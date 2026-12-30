@@ -19,17 +19,20 @@ Drop Cacheus in front of any HTTP/1.1, HTTP/2, or unary gRPC service to cache re
 
 ## Benchmarks
 
-Benchmarked against **HAProxy** and **Nginx** on a simple HTTP caching workload using [k6](https://k6.io/): `ramping-arrival-rate` from `100` to `20,000 req/s` over 5 minutes against a local `hashicorp/http-echo` upstream, with each proxy constrained to `2 CPUs` in Docker.
+Benchmarked locally against **HAProxy 3.5.2** and **Nginx 1.31.11** on an Apple M5 Pro (macOS, loopback) using [`oha`](https://github.com/hatoo/oha): `100` concurrent HTTP/1.1 keep-alive connections for `15s` (after a `3s` warmup), `2` worker threads/processes per proxy, `100%` verified cache hit rate, `0` errors.
 
-| Proxy | Peak Throughput | Total Requests | Failures | Avg / P95 Latency | Report |
-|---|---:|---:|---:|---:|---|
-| **Cacheus** | **19.1k req/s** | **2.96M** | **0%** | 163 ms / 598 ms | [PDF](benches/comparisons/cache/baseline/report.pdf) |
-| **HAProxy**\* | 9.53k req/s | 1.95M | 0% | 10.1 ms / 20.7 ms | [PDF](benches/comparisons/cache/haproxy/report.pdf) |
-| **Nginx** | 5.77k req/s | 929k | 6.0% | 1.13 s / 4.82 s | [PDF](benches/comparisons/cache/nginx/report.pdf) |
+| Payload | Proxy | Throughput | Avg | P50 | P95 | P99 |
+|---|---|---:|---:|---:|---:|---:|
+| **11 B** | **Cacheus** | **167.5k req/s** | **0.60 ms** | **0.58 ms** | 0.85 ms | 1.01 ms |
+| | HAProxy 3.5.2 | 162.1k req/s | 0.62 ms | 0.60 ms | **0.79 ms** | **0.90 ms** |
+| | Nginx 1.31.11 | 124.0k req/s | 0.81 ms | 0.72 ms | 1.06 ms | 2.05 ms |
+| **10 KiB** | **Cacheus** | 153.0k req/s | 0.65 ms | 0.63 ms | 0.99 ms | 1.18 ms |
+| | HAProxy 3.5.2 | **159.7k req/s** | **0.63 ms** | **0.61 ms** | **0.82 ms** | **0.94 ms** |
+| | Nginx 1.31.11 | 86.6k req/s | 1.15 ms | 0.85 ms | 2.22 ms | 8.48 ms |
 
-Cacheus sustained **~2× HAProxy's** and **~3.3× Nginx's** peak throughput with zero dropped requests.
+Cacheus matches HAProxy's in-memory cache performance (~153–167k req/s, sub-millisecond P95) and outperforms tuned Nginx (`open_file_cache` + `sendfile`) by **+35% on 11 B** and **+77% on 10 KiB** (with ~7× lower P99 tail latency).
 
-> \* **Methodology notes:** HAProxy was run with `preAllocatedVUs: 100` (vs. `10,000` VUs for Cacheus and Nginx), which caps in-flight queueing once it saturates around ~9.5k req/s and keeps observed latency lower. Nginx used `worker_processes 1` with its disk-backed `proxy_cache_path`, while Cacheus and HAProxy served from memory. Docker Compose files, proxy configs, and k6 scripts are in [`benches/comparisons/cache/`](benches/comparisons/cache/).
+> **Setup:** Cacheus (`in_memory`, 2 Tokio workers), HAProxy (`cache`, `nbthread 2`), and Nginx (`proxy_cache` + `open_file_cache`, `worker_processes 2`, `access_log off`) all cached the same HTTP/1.1 upstream with `Cache-Control: public, max-age=600`. Reference comparison configs live in [`benches/comparisons/cache/`](benches/comparisons/cache/).
 
 ## Quick Start
 
