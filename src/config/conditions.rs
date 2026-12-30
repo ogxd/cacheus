@@ -39,44 +39,25 @@ impl Condition {
 
 fn contains_wildcard(text: &str, pattern: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
-
-    if parts.len() == 1 {
+    let (first, rest) = parts.split_first().unwrap();
+    let Some((last, middle)) = rest.split_last() else {
         return text == pattern;
+    };
+
+    if text.len() < first.len() + last.len() || !text.starts_with(first) || !text.ends_with(last) {
+        return false;
     }
 
-    let starts_with = if !pattern.starts_with('*') {
-        if let Some(first) = parts.first() {
-            if !text.starts_with(first) {
-                return false;
-            }
-            Some(first.len())
-        } else {
-            None
-        }
-    } else {
-        Some(0)
-    };
-
-    if !pattern.ends_with('*') {
-        if let Some(last) = parts.last() {
-            if !text.ends_with(last) {
-                return false;
-            }
-        }
-    };
-
-    let mut pos = starts_with.unwrap_or(0);
-    for part in parts.iter().filter(|&&p| !p.is_empty()).skip(1).take(parts.len() - 2) {
-        if let Some(found) = text[pos..].find(part) {
-            pos += found + part.len();
-        } else {
-            return false;
+    let mut remaining = &text[first.len()..text.len() - last.len()];
+    for part in middle.iter().filter(|p| !p.is_empty()) {
+        match remaining.find(part) {
+            Some(found) => remaining = &remaining[found + part.len()..],
+            None => return false,
         }
     }
 
     true
 }
-
 
 #[cfg(test)]
 mod tests
@@ -92,5 +73,36 @@ mod tests
         assert!(!contains_wildcard("abcdf", "a*e"));
         assert!(contains_wildcard("abc", "abc"));
         assert!(contains_wildcard("abc", "*abc*"));
+    }
+
+    #[test]
+    fn contains_wildcard_leading_star()
+    {
+        assert!(contains_wildcard("xxaxx", "*a*"));
+        assert!(!contains_wildcard("xxbxx", "*a*"));
+        assert!(!contains_wildcard("anything", "*latest.json*"));
+        assert!(contains_wildcard("/storage/v1/b/x/o/latest.json?alt=media", "*latest.json*"));
+        assert!(!contains_wildcard("/storage/v1/b/x/o/models%2Fb%2Fapac%2Fv%2F1%2Fp.bin?alt=media", "*latest.json*"));
+    }
+
+    #[test]
+    fn contains_wildcard_ordered_parts()
+    {
+        assert!(contains_wildcard("xaxbx", "*a*b*"));
+        assert!(!contains_wildcard("xbxax", "*a*b*"));
+        assert!(!contains_wildcard("xaxax", "*a*b*"));
+        assert!(contains_wildcard("ab", "a*b"));
+        assert!(contains_wildcard("axxb", "a*b"));
+        assert!(!contains_wildcard("ba", "a*b"));
+        assert!(!contains_wildcard("a", "a*a"));
+        assert!(contains_wildcard("abc", "*"));
+    }
+
+    #[test]
+    fn contains_wildcard_exact()
+    {
+        assert!(contains_wildcard("abc", "abc"));
+        assert!(!contains_wildcard("abcd", "abc"));
+        assert!(!contains_wildcard("xabc", "abc"));
     }
 }
