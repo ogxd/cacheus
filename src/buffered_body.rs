@@ -145,6 +145,12 @@ impl BufferedBody
     {
         BufferedBody { bufs: Bytes::copy_from_slice(b), trailers: None }
     }
+
+    /// Takes the bytes without copying them.
+    pub fn from_bytes(bufs: Bytes) -> BufferedBody
+    {
+        BufferedBody { bufs, trailers: None }
+    }
 }
 
 impl Body for BufferedBody
@@ -204,6 +210,14 @@ mod tests {
         let copy = body.clone();
 
         assert_eq!(copy.body_bytes().as_ptr(), body.body_bytes().as_ptr());
+    }
+
+    #[test]
+    fn from_bytes_does_not_copy() {
+        let bytes = Bytes::from(vec![7u8; 4096]);
+        let shared = bytes.as_ptr();
+
+        assert_eq!(BufferedBody::from_bytes(bytes).body_bytes().as_ptr(), shared);
     }
 
     #[tokio::test]

@@ -402,7 +402,8 @@ impl Middleware for Forward {
                 return None;
             }
         };
-        let body = BufferedBody::from_body(&bytes);
+        // A large artifact would otherwise be held twice until the request ends
+        let body = BufferedBody::from_bytes(bytes);
         let response = builder.body(body).expect("Failed to build response");
         return Some(response);
     }
