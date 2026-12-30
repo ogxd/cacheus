@@ -22,6 +22,14 @@ minimum_log_level: info
 
 # Middlewares are applied in the order they are defined.
 middlewares:
+  - log:
+      # Logs once the response is known, so `when` can test it. Variables are listed below.
+      level: info
+      when:
+        not:
+          path_contains: '*latest.json*'
+      # GET /o/models/b/p.bin?alt=media: served from cache, 200, 117.0 MiB in 340 ms
+      value: '$method $path_decoded: $cache_outcome, $status, $body_size in $duration_ms ms'
   - block_request:
       # Every middleware can have conditions.
       # If conditions are met, the middleware will apply its logic, otherwise it will just hand the request to the next middleware.
@@ -56,6 +64,23 @@ caches:
       disk_size_bytes: 1073741824
       ttl_seconds: 86400
 ```
+
+### Variables
+
+`log` and `add_response_header` values can use `$name` or `${name}`. The longest name wins, so `$path_decoded` is not read as `$path`, and an unknown or unset variable renders `-`.
+
+| Variable | Value |
+|---|---|
+| `$method`, `$host` | from the request |
+| `$path` | path and query as received |
+| `$path_decoded` | the same, percent-decoded: `models%2Fb` reads `models/b` |
+| `$status` | HTTP code of the response, or `none` |
+| `$body_bytes` | response body length in bytes |
+| `$body_size` | the same in binary units: `812 B`, `3.4 KiB`, `117.0 MiB` |
+| `$duration_ms` | milliseconds since the request arrived |
+| `$cache_status` | `hit`, `miss`, `stale`, `delayed`, `bypass` (the cache's `when` was false) or `na` (no cache ran); also the Prometheus label |
+| `$cache_outcome` | `$cache_status` in words, e.g. `served from cache`, or `fetched from the target, not cached` when a miss is not stored |
+| `$forward_target` | URL the request was forwarded to |
 
 Call google.com through Cacheus:
 ```bash

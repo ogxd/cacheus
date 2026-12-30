@@ -3,7 +3,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 use hyper::{header::{HeaderName, HeaderValue}, Request, Response, Uri};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
-use crate::{CallContext, buffered_body::BufferedBody, cache_status, config::{cache::CachedResponse, conditions::Condition}};
+use crate::{CallContext, buffered_body::BufferedBody, cache_status, config::{cache::CachedResponse, conditions::Condition}, variables};
 use reqwest as rw;
 
 trait Middleware {
@@ -103,6 +103,10 @@ impl CacheMiddleware {
         context.variables.insert(cache_status::VARIABLE.to_string(), status.to_string());
     }
 
+    fn set_outcome(context: &mut CallContext, outcome: &str) {
+        context.variables.insert(cache_status::OUTCOME_VARIABLE.to_string(), outcome.to_string());
+    }
+
     fn has_status(context: &CallContext, status: &str) -> bool {
         context.variables.get(cache_status::VARIABLE).is_some_and(|v| v == status)
     }
@@ -131,6 +135,7 @@ impl CacheMiddleware {
 impl Middleware for CacheMiddleware {
     async fn on_request(&self, context: &mut CallContext, request: &mut Request<BufferedBody>) -> Option<Response<BufferedBody>> {
         if !self.when.as_ref().is_none_or(|w| w.evaluate(&request)) {
+            Self::set_status(context, cache_status::BYPASS);
             return None;
         }
         let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) else {
@@ -172,7 +177,7 @@ impl Middleware for CacheMiddleware {
         // Here we have a problem: imagine we only want to cache 200 OK responses, so we add when: status_code_is: 200. 
         // If the response is 404, we may want to return a stale instead of a miss. But since the when condition fails, we won't even look into the cache.
         // To handle such case, we handle the stale logic before the when condition.
-        if Self::served_from_cache(context) {
+        if Self::served_from_cache(context) || Self::has_status(context, cache_status::BYPASS) {
             return;
         }
         let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) else {
@@ -186,6 +191,8 @@ impl Middleware for CacheMiddleware {
             if context.stale_response.is_some() {
                 Self::set_status(context, cache_status::STALE);
                 response.replace(context.stale_response.take().unwrap());
+            } else {
+                Self::set_outcome(context, if has_response { cache_status::OUTCOME_NOT_STORED } else { cache_status::OUTCOME_TARGET_FAILED });
             }
             return;
         }
@@ -286,7 +293,7 @@ impl Middleware for Forward {
             .build()
             .expect("Failed to build target URI");
 
-        context.variables.insert("$forward_target".to_string(), target_uri.to_string());
+        context.variables.insert(variables::FORWARD_TARGET.to_string(), target_uri.to_string());
 
         // Build reqwest request
         let url = target_uri.to_string();
@@ -363,9 +370,8 @@ impl Middleware for AddHeader {
         if !self.when.as_ref().is_none_or(|w| w.evaluate_with_response(&request, &response)) {
             return;
         }
+        let value = variables::render(&self.value, _context, response);
         if let Some(response) = response {
-            // Replace variables in header value, if any
-            let value = _context.variables.iter().fold(self.value.clone(), |acc, (k, v)| acc.replace(k.as_str(), v.as_str()));
             // Insert the header
             response.headers_mut().insert(
                 HeaderName::from_str(self.name.as_str()).unwrap(), // Clearly not optimal
@@ -414,8 +420,7 @@ impl Middleware for Log {
         if !self.when.as_ref().is_none_or(|w| w.evaluate_with_response(&request, &response)) {
             return;
         }
-        // Replace variables in header value, if any
-        let value = _context.variables.iter().fold(self.value.clone(), |acc, (k, v)| acc.replace(k.as_str(), v.as_str()));
+        let value = variables::render(&self.value, _context, response);
         log::log!(log::Level::from_str(self.level.as_str()).unwrap_or(log::Level::Info), "{}", value);
     }
 }
