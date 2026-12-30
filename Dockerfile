@@ -1,4 +1,4 @@
-FROM rust:1.93-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 
 RUN apt-get update && \
     apt-get install pkg-config libssl-dev -y

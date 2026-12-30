@@ -53,23 +53,24 @@ http-body-util = "0.1"
 gxhash = "3.1.1"
 serde_yaml = "0.9.34"
 serde = { version = "1.0", features = ["derive"] }
-rand = "0.8.5"
+rand = "0.10.0"
 futures = { version = "0.3" }
 hyper-util = { version = "0.1", features = ["full"] }
 pin-project-lite = "0.2.14"
 futures-core = "0.3.30"
-prometheus = "0.13"
+prometheus = "0.14"
 serde-inline-default = "0.2.3"
 enum_dispatch = "0.3.13"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 
 [dev-dependencies]
-tonic = "0.11"
-prost = "0.12"
-itertools = "0.12.1"
-criterion = { version = "0.5.1" }
-warp = "0.3"
+tonic = "0.14"
+prost = "0.14"
+tonic-prost = "0.14"
+itertools = "0.15.0"
+criterion = { version = "0.8.0" }
+warp = { version = "0.4", features = ["server"] }
 tempfile = "3"
 
 [build-dependencies]
-tonic-build = "0.11"
+tonic-prost-build = "0.14"
