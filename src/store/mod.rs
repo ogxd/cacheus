@@ -1,5 +1,6 @@
 mod disk;
 mod memory;
+mod retry;
 
 use std::io::BufReader;
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use tokio::task::JoinHandle;
 use crate::config::cache::CachedResponse;
 use disk::DiskStore;
 use memory::MemoryLru;
+pub use retry::RetryTracker;
 
 /// Cache entries held in memory and, when a disk store is configured, persisted to disk.
 pub struct CacheStore
@@ -18,6 +20,7 @@ pub struct CacheStore
     disk: Option<Arc<DiskStore>>,
     // Concurrent misses after a restart would otherwise each load the same large entry in memory
     disk_load: tokio::sync::Mutex<()>,
+    retry: RetryTracker,
 }
 
 impl CacheStore
@@ -29,6 +32,7 @@ impl CacheStore
             memory: Mutex::new(MemoryLru::new(memory_size_bytes)),
             disk: None,
             disk_load: tokio::sync::Mutex::new(()),
+            retry: RetryTracker::default(),
         }
     }
 
@@ -47,7 +51,13 @@ impl CacheStore
             memory: Mutex::new(MemoryLru::new(memory_size_bytes)),
             disk,
             disk_load: tokio::sync::Mutex::new(()),
+            retry: RetryTracker::default(),
         }
+    }
+
+    pub fn retry(&self) -> &RetryTracker
+    {
+        &self.retry
     }
 
     /// Returns the entry from memory, or loads it from disk into memory.

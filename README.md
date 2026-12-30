@@ -32,6 +32,8 @@ middlewares:
       # Will lookup in the cache and return it when cache hit.
       # Will store the response in the cache when cache miss.
       cache_name: files
+      # After the target fails, the target is not called again for this delay: the expired entry is served, or the failed response when there is none. Default: 60.
+      retry_delay_seconds: 60
   - forward_request:
       # Finally forward the request to the target service.
       # Happens unless the request was blocked or cached in a previous middleware.

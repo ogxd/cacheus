@@ -3,7 +3,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 use hyper::{header::{HeaderName, HeaderValue}, Request, Response, Uri};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
-use crate::{CallContext, buffered_body::BufferedBody, config::{cache::CachedResponse, conditions::Condition}};
+use crate::{CallContext, buffered_body::BufferedBody, cache_status, config::{cache::CachedResponse, conditions::Condition}};
 use reqwest as rw;
 
 trait Middleware {
@@ -85,6 +85,40 @@ pub struct CacheMiddleware {
     pub cache_name: String,
     #[serde(default)]
     pub when: Option<Condition>,
+    /// After an upstream failure, the target is not called for this delay: the stale entry is served, or the failed response when there is none.
+    #[serde(default = "default_retry_delay_seconds")]
+    pub retry_delay_seconds: u64,
+}
+
+fn default_retry_delay_seconds() -> u64 {
+    60
+}
+
+impl CacheMiddleware {
+    fn retry_delay(&self) -> Duration {
+        Duration::from_secs(self.retry_delay_seconds)
+    }
+
+    fn set_status(context: &mut CallContext, status: &str) {
+        context.variables.insert(cache_status::VARIABLE.to_string(), status.to_string());
+    }
+
+    fn has_status(context: &CallContext, status: &str) -> bool {
+        context.variables.get(cache_status::VARIABLE).is_some_and(|v| v == status)
+    }
+
+    fn served_from_cache(context: &CallContext) -> bool {
+        [cache_status::HIT, cache_status::STALE, cache_status::DELAYED].iter().any(|status| Self::has_status(context, status))
+    }
+
+    /// Answer during the retry delay when the target failed without any response (transport error).
+    fn unreachable_response(&self) -> Response<BufferedBody> {
+        Response::builder()
+            .status(502)
+            .header("Retry-After", self.retry_delay_seconds)
+            .body(BufferedBody::from_body(b"Target unreachable, retry later"))
+            .unwrap()
+    }
 }
 
 // - Stale
@@ -99,35 +133,38 @@ impl Middleware for CacheMiddleware {
         if !self.when.as_ref().is_none_or(|w| w.evaluate(&request)) {
             return None;
         }
-        if let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) {
-            let key = cache_config.create_key(&request);
-            match cache_instance.get(key).await {
-                None => {
-                    context.variables.insert("$cache_status".to_string(), "miss".to_string());
-                },
-                Some(cached_response) => {
-                    let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-                    if current_epoch.saturating_sub(cached_response.insertion_epoch) > cache_config.ttl_seconds() {
-                        // Stale entry! We keep it in case we need it later
-                        context.stale_response.replace(cached_response.response.clone());
-                        // Stale is considered a miss in the context of the a fresh lookup
-                        context.variables.insert("$cache_status".to_string(), "miss".to_string());
-                    }
-                    else
-                    {
-                        // Cache hit!
-                        context.variables.insert("$cache_status".to_string(), "hit".to_string());
-                        return Some(cached_response.response.clone());
-                    }
-                }
-            }
-        }
-        else
-        {
+        let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) else {
             log::error!("No cache named '{}' found. Verify configuration.", self.cache_name);
             // Cache not found, treat as miss
-            context.variables.insert("$cache_status".to_string(), "miss".to_string());
+            Self::set_status(context, cache_status::MISS);
+            return None;
+        };
+        let key = cache_config.create_key(&request);
+        let Some(cached_response) = cache_instance.get(key).await else {
+            if cache_instance.retry().is_delayed(key) {
+                let response = cache_instance.retry().failed_response(key).unwrap_or_else(|| self.unreachable_response());
+                Self::set_status(context, cache_status::DELAYED);
+                return Some(response);
+            }
+            Self::set_status(context, cache_status::MISS);
+            return None;
+        };
+
+        let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        if current_epoch.saturating_sub(cached_response.insertion_epoch) <= cache_config.ttl_seconds() {
+            Self::set_status(context, cache_status::HIT);
+            return Some(cached_response.response.clone());
         }
+
+        if cache_instance.retry().is_delayed(key) {
+            Self::set_status(context, cache_status::STALE);
+            return Some(cached_response.response.clone());
+        }
+
+        // Stale entry! We keep it in case we need it later
+        context.stale_response.replace(cached_response.response.clone());
+        // Stale is considered a miss in the context of the a fresh lookup
+        Self::set_status(context, cache_status::MISS);
         return None;
     }
 
@@ -135,28 +172,26 @@ impl Middleware for CacheMiddleware {
         // Here we have a problem: imagine we only want to cache 200 OK responses, so we add when: status_code_is: 200. 
         // If the response is 404, we may want to return a stale instead of a miss. But since the when condition fails, we won't even look into the cache.
         // To handle such case, we handle the stale logic before the when condition.
-        let has_response = response.is_some();
-        let when_applies = self.when.as_ref().is_none_or(|w| w.evaluate_with_response(&request, &response));
-        if (!has_response || !when_applies) && context.stale_response.is_some() {
-            context.variables.insert("$cache_status".to_string(), "stale".to_string());
-            response.replace(context.stale_response.take().unwrap());
-        }
-        if !when_applies {
+        if Self::served_from_cache(context) {
             return;
         }
-        if has_response
-        {
-            // Response: either miss (fetched from subsequent middleware) or hit (taken from cache)
-            // In case of miss, we insert the response into the cache
-            if context.variables.get("$cache_status").map_or(false, |v| v == "hit") {
-                return;
+        let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) else {
+            return;
+        };
+        let key = cache_config.create_key(&request);
+        let has_response = response.is_some();
+        let when_applies = self.when.as_ref().is_none_or(|w| w.evaluate_with_response(&request, &response));
+        if !has_response || !when_applies {
+            cache_instance.retry().record_failure(key, self.retry_delay(), response.clone());
+            if context.stale_response.is_some() {
+                Self::set_status(context, cache_status::STALE);
+                response.replace(context.stale_response.take().unwrap());
             }
-            if let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) {
-                let key = cache_config.create_key(&request);
-                let insertion_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-                cache_instance.insert(key, CachedResponse { insertion_epoch: insertion_epoch, response: response.clone().unwrap() });
-            }
+            return;
         }
+        let insertion_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        cache_instance.insert(key, CachedResponse { insertion_epoch: insertion_epoch, response: response.clone().unwrap() });
+        cache_instance.retry().clear(key);
     }
 }
 
@@ -393,6 +428,14 @@ mod tests {
     use super::*;
     use crate::config::CacheConfig;
 
+    #[test]
+    fn retry_delay_defaults_to_sixty_seconds()
+    {
+        let middleware: CacheMiddleware = serde_yaml::from_str("cache_name: files").unwrap();
+
+        assert_eq!(middleware.retry_delay_seconds, 60);
+    }
+
     #[tokio::test]
     async fn test_cache_middleware() {
 
@@ -409,6 +452,7 @@ mod tests {
         let middleware = CacheMiddleware {
             cache_name: "test_cache".to_string(),
             when: None,
+            retry_delay_seconds: 0,
         };
 
         // Create cache
@@ -438,14 +482,14 @@ mod tests {
         middleware.on_response(&mut call_context, &request, &mut remote_response).await;
 
         assert!(cache_response.is_none());
-        assert_eq!(call_context.variables.get("$cache_status"), Some(&"miss".to_string()));
+        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::MISS));
 
         // Call middleware second, expecting a hit
         let mut cache_response = middleware.on_request(&mut call_context, &mut request).await;
         assert!(cache_response.is_some());
         middleware.on_response(&mut call_context, &request, &mut cache_response).await;
 
-        assert_eq!(call_context.variables.get("$cache_status"), Some(&"hit".to_string()));
+        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::HIT));
 
         // Wait for 3s, then entry should be stale
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -456,14 +500,14 @@ mod tests {
 
         assert!(cache_response.is_none(), "Expected no response from cache since entry is stale");
         assert!(stale_response.is_some(), "Expected stale response to be returned");
-        assert_eq!(call_context.variables.get("$cache_status"), Some(&"stale".to_string()));
+        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::STALE));
 
         // Call again, but now the remote call is successful, so we should cache the new response and get a miss
         let cache_response = middleware.on_request(&mut call_context, &mut request).await;
         middleware.on_response(&mut call_context, &request, &mut remote_response).await;
 
         assert!(cache_response.is_none(), "Expected no response from cache since entry is stale");
-        assert_eq!(call_context.variables.get("$cache_status"), Some(&"miss".to_string()));
+        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::MISS));
     }
 
     const TRUNCATED_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
