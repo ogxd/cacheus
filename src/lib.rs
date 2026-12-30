@@ -3,12 +3,14 @@ extern crate log;
 
 mod buffered_body;
 mod cache_status;
+mod clock;
 mod codec;
 // mod caches;
 mod collections;
 // pub mod config;
 pub mod config;
 mod executor;
+mod fast_http1;
 mod metrics;
 mod store;
 mod variables;
@@ -26,13 +28,10 @@ pub use config::{Configuration, MiddlewareEnum};
 use buffered_body::BufferedBody;
 use executor::TokioExecutor;
 use futures::join;
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_tls::HttpsConnector;
-use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioIo;
 use log::LevelFilter;
 use serde::de::StdError;
@@ -98,6 +97,7 @@ impl CacheusServer
         }
 
         let server = Arc::new(server);
+        let fast_plan = fast_http1::FastHttp1Plan::build(&server).map(Arc::new);
 
         let service_address = SocketAddr::from(([0, 0, 0, 0], server.configuration.listening_port));
         info!("Service listening on http://{}",service_address);
@@ -106,15 +106,16 @@ impl CacheusServer
             // We start a loop to continuously accept incoming connections
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                // Use an adapter to access something implementing `tokio::io` traits as if they implement
-                // `hyper::rt` IO traits.
-                let io = TokioIo::new(stream);
+                let _ = stream.set_nodelay(true);
                 let server = server.clone();
                 if configuration.http2_only {
+                    let io = TokioIo::new(stream);
                     tokio::task::spawn(async move {
                         trace!("Listening for http2 connections...");
                         let server_for_metrics = server.clone();
                         if let Err(err) = http2::Builder::new(TokioExecutor)
+                            .adaptive_window(true)
+                            .max_concurrent_streams(1024)
                             .serve_connection(io, service_fn(move |req| CacheusServer::call_async(server.clone(), req)))
                             .await
                         {
@@ -122,7 +123,12 @@ impl CacheusServer
                             warn!("Error serving connection: {:?}", err);
                         }
                     });
+                } else if let Some(plan) = fast_plan.clone() {
+                    tokio::task::spawn(async move {
+                        fast_http1::serve_connection(server, plan, stream).await;
+                    });
                 } else {
+                    let io = TokioIo::new(stream);
                     tokio::task::spawn(async move {
                         trace!("Listening for http1 connections...");
                         let server_for_metrics = server.clone();
@@ -195,48 +201,51 @@ impl CacheusServer
         Ok(Response::new(BufferedBody::from_body(&server.metrics.encode())))
     }
 
-    async fn call_async(
+    pub(crate) async fn call_async(
         service: Arc<CacheusServer>, request: Request<Incoming>,
     ) -> Result<Response<BufferedBody>, CacheusError>
     {
         trace!("Request received");
 
+        // Request buffering (skip allocation/polling for body-less requests)
+        let (parts, body) = request.into_parts();
+        let buffered_body = if body.is_end_stream() {
+            BufferedBody::default()
+        } else {
+            BufferedBody::collect_buffered(body).await.unwrap()
+        };
+        let buffered_request = Request::from_parts(parts, buffered_body);
+
+        CacheusServer::call_buffered(&service, buffered_request).await
+    }
+
+    pub(crate) async fn call_buffered(
+        service: &Arc<CacheusServer>, request: Request<BufferedBody>,
+    ) -> Result<Response<BufferedBody>, CacheusError>
+    {
         let mut context = CallContext {
             caches: service.caches.clone(),
             ..Default::default()
         };
 
-        let response = CacheusServer::call_internal_async(&service, &mut context, request).await;
+        let response = CacheusServer::handle(service, &mut context, request).await;
 
-        let elapsed = context.received_at.elapsed();
+        let elapsed = context.received_at.elapsed().as_secs_f64();
         let cache_status = context.cache_status();
-        service.metrics.request_duration.with_label_values(&[cache_status]).observe(elapsed.as_secs_f64());
-        //service.metrics.cache_entries.set(service.cache.len() as f64);
         match response {
             Ok(ok) => {
-                service.metrics.requests.with_label_values(&[cache_status, ok.status().as_str()]).inc();
+                service.metrics.observe_request(cache_status, Some(ok.status().as_u16()), elapsed);
                 Ok(ok)
             }
             Err(e) => {
-                service.metrics.requests.with_label_values(&[cache_status, "error"]).inc();
+                service.metrics.observe_request(cache_status, None, elapsed);
                 Err(e)
             }
         }
     }
 
-    async fn call_internal_async(service: &Arc<CacheusServer>, context: &mut CallContext, request: Request<Incoming>,) -> Result<Response<BufferedBody>, CacheusError>
-    {
-        // Request buffering
-        let (parts, body) = request.into_parts();
-        let buffered_body = BufferedBody::collect_buffered(body).await.unwrap();
-        let buffered_request = Request::from_parts(parts, buffered_body);
-
-        CacheusServer::handle(service, context, buffered_request).await
-    }
-
     async fn handle(service: &Arc<CacheusServer>, context: &mut CallContext, mut request: Request<BufferedBody>) -> Result<Response<BufferedBody>, CacheusError>
     {
-        variables::set_request_variables(context, &request);
         let response = CacheusServer::run_middlewares(&service.configuration, context, &mut request).await;
 
         response.ok_or_else(|| CacheusError { message: "No response generated by middlewares".to_string() })
@@ -267,7 +276,10 @@ impl CacheusServer
 }
 
 pub struct CallContext {
-    variables: HashMap<String, String>,
+    pub(crate) cache_status: Option<&'static str>,
+    pub(crate) cache_outcome: Option<&'static str>,
+    pub(crate) forward_target: Option<String>,
+    extra_vars: Option<HashMap<String, String>>,
     stale_response: Option<Response<BufferedBody>>,
     caches: Arc<HashMap<String, (CacheConfig, CacheStore)>>,
     received_at: std::time::Instant,
@@ -277,18 +289,40 @@ pub struct CallContext {
 
 impl Default for CallContext {
     fn default() -> Self {
-        Self { variables: HashMap::new(), stale_response: None, caches: Arc::default(), received_at: std::time::Instant::now(), fetch: None }
+        Self {
+            cache_status: None,
+            cache_outcome: None,
+            forward_target: None,
+            extra_vars: None,
+            stale_response: None,
+            caches: Arc::default(),
+            received_at: std::time::Instant::now(),
+            fetch: None,
+        }
     }
 }
 
 impl CallContext {
     /// `na` when no cache middleware ran.
-    fn cache_status(&self) -> &str {
-        self.variables.get(cache_status::VARIABLE).map_or(cache_status::UNKNOWN, String::as_str)
+    #[inline]
+    pub(crate) fn cache_status(&self) -> &str {
+        self.cache_status.unwrap_or(cache_status::UNKNOWN)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_extra_var(&mut self, name: &str, value: String) {
+        self.extra_vars
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_string(), value);
+    }
+
+    #[inline]
+    pub(crate) fn extra_var(&self, name: &str) -> Option<&str> {
+        self.extra_vars.as_ref()?.get(name).map(String::as_str)
     }
 }
 
-struct CacheusError
+pub(crate) struct CacheusError
 {
     message: String,
 }
@@ -410,7 +444,7 @@ caches:
         let (cache_config, store) = server.caches.get(CACHE_NAME).unwrap();
         let key = cache_config.create_key(&Request::builder().uri(uri).body(BufferedBody::default()).unwrap());
         let response = Response::builder().status(200).body(BufferedBody::from_body(STALE_BODY)).unwrap();
-        store.insert(key, CachedResponse { insertion_epoch: 0, response });
+        store.insert(key, CachedResponse::new(0, response));
         server
     }
 
@@ -429,7 +463,7 @@ caches:
     {
         let mut context = CallContext { caches: server.caches.clone(), ..Default::default() };
         let response = CacheusServer::handle(server, &mut context, request()).await.unwrap();
-        let status = context.variables.get(cache_status::VARIABLE).cloned().unwrap_or_default();
+        let status = context.cache_status.unwrap_or_default().to_string();
         (status, response.status().as_u16(), response.body().body_bytes().to_vec())
     }
 
@@ -440,8 +474,9 @@ caches:
     {
         let mut context = CallContext { caches: server.caches.clone(), ..Default::default() };
         let request = Request::builder().method("GET").uri(uri).body(BufferedBody::default()).unwrap();
+        let request_copy = Request::builder().method("GET").uri(uri).body(BufferedBody::default()).unwrap();
         let response = CacheusServer::handle(server, &mut context, request).await.ok();
-        variables::render(template, &context, &response)
+        variables::render(template, &context, Some(&request_copy), &response)
     }
 
     #[tokio::test]

@@ -1,6 +1,8 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::OnceLock;
+use bytes::{Bytes, BytesMut};
 use gxhash::GxHasher;
 use serde::{Serialize, Deserialize};
 use serde_inline_default::serde_inline_default;
@@ -10,6 +12,9 @@ use crate::store::CacheStore;
 use hyper::{Request, Response, StatusCode};
 
 const FORMAT_VERSION: u8 = 1;
+/// Payloads up to this size are combined with their HTTP/1.1 headers into one contiguous buffer
+/// so they are written in a single syscall; larger payloads keep headers and body separate to avoid duplicating RAM.
+const INLINE_WIRE_BODY_LIMIT: usize = 256 * 1024;
 
 /// Cache configuration types
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -71,13 +76,50 @@ pub struct HybridCacheConfig {
     pub hash_body: bool,
 }
 
-#[derive(Debug, Clone)]
+/// Pre-serialized HTTP/1.1 wire representation of a cached response.
+#[derive(Debug)]
+pub enum WireHttp1 {
+    /// Status line + headers + CRLF + body in one contiguous slice (single `write` syscall).
+    Contiguous(Bytes),
+    /// Status line + headers + CRLF in `head`, followed by shared `body` (zero body duplication for large artifacts).
+    Split { head: Bytes, body: Bytes },
+}
+
+#[derive(Debug)]
 pub struct CachedResponse {
     pub insertion_epoch: u64,
     pub response: Response<BufferedBody>,
+    wire_http1: OnceLock<Option<WireHttp1>>,
+}
+
+impl Clone for CachedResponse {
+    fn clone(&self) -> Self {
+        Self {
+            insertion_epoch: self.insertion_epoch,
+            response: self.response.clone(),
+            wire_http1: OnceLock::new(),
+        }
+    }
 }
 
 impl CachedResponse {
+    pub fn new(insertion_epoch: u64, response: Response<BufferedBody>) -> Self {
+        Self {
+            insertion_epoch,
+            response,
+            wire_http1: OnceLock::new(),
+        }
+    }
+
+    /// Returns the cached HTTP/1.1 wire bytes, encoding them once on first use.
+    /// Extra headers (e.g. from static `add_response_header` middlewares) are appended in order.
+    #[inline]
+    pub fn wire_http1(&self, extra_headers: &[(String, String)]) -> Option<&WireHttp1> {
+        self.wire_http1
+            .get_or_init(|| encode_wire_http1(&self.response, extra_headers))
+            .as_ref()
+    }
+
     pub fn encode(&self, writer: &mut impl Write) -> io::Result<()> {
         codec::write_u8(writer, FORMAT_VERSION)?;
         codec::write_u64(writer, self.insertion_epoch)?;
@@ -99,7 +141,7 @@ impl CachedResponse {
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
-        Ok(Self { insertion_epoch, response })
+        Ok(Self::new(insertion_epoch, response))
     }
 
     /// Approximate memory footprint of the entry, in bytes.
@@ -110,45 +152,160 @@ impl CachedResponse {
     }
 }
 
+pub fn encode_wire_http1(response: &Response<BufferedBody>, extra_headers: &[(String, String)]) -> Option<WireHttp1> {
+    if response.body().trailers().is_some() {
+        return None;
+    }
+    let status = response.status();
+    let reason = status.canonical_reason().unwrap_or("");
+    let body = response.body().as_bytes();
+    let inline_body = body.len() <= INLINE_WIRE_BODY_LIMIT;
+
+    let mut est = 64 + response.headers().len() * 48 + extra_headers.len() * 48;
+    if inline_body {
+        est += body.len();
+    }
+    let mut buf = BytesMut::with_capacity(est);
+
+    // Status line
+    buf.extend_from_slice(b"HTTP/1.1 ");
+    let code = status.as_u16();
+    buf.extend_from_slice(&[
+        b'0' + (code / 100) as u8,
+        b'0' + ((code / 10) % 10) as u8,
+        b'0' + (code % 10) as u8,
+    ]);
+    buf.extend_from_slice(b" ");
+    buf.extend_from_slice(reason.as_bytes());
+    buf.extend_from_slice(b"\r\n");
+
+    let mut has_content_length = false;
+    for (name, value) in response.headers().iter() {
+        let name_str = name.as_str();
+        // Skip hop-by-hop framing headers; we always emit explicit Content-Length.
+        if name_str.eq_ignore_ascii_case("transfer-encoding")
+            || name_str.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        // Skip headers overridden by `extra_headers`.
+        if extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name_str)) {
+            continue;
+        }
+        if name_str.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+        }
+        buf.extend_from_slice(name_str.as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    for (name, value) in extra_headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+        }
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    if !has_content_length {
+        buf.extend_from_slice(b"content-length: ");
+        let mut len_buf = [0u8; 20];
+        let len_str = format_usize(body.len(), &mut len_buf);
+        buf.extend_from_slice(len_str);
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    buf.extend_from_slice(b"\r\n");
+
+    if inline_body {
+        buf.extend_from_slice(body);
+        Some(WireHttp1::Contiguous(buf.freeze()))
+    } else {
+        Some(WireHttp1::Split {
+            head: buf.freeze(),
+            body: body.clone(),
+        })
+    }
+}
+
+#[inline]
+fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut i = 20;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
+}
+
 impl CacheConfig {
-    /// Create a cache key from a request
-    pub fn create_key(&self, request: &Request<BufferedBody>) -> u128 {
+    #[inline]
+    pub fn hash_path(&self) -> bool {
         match self {
-            CacheConfig::InMemory { in_memory } => {
-                let mut hasher = GxHasher::with_seed(123);
-                // Different path/query means different key
-                if in_memory.hash_path {
-                    request.uri().path().hash(&mut hasher);
-                }
-                if in_memory.hash_query {
-                    if let Some(query) = request.uri().query() {
-                        query.hash(&mut hasher);
-                    }
-                }
-                if in_memory.hash_body {
-                    request.body().hash(&mut hasher);
-                }
-                hasher.finish_u128()
-            },
-            CacheConfig::Hybrid { hybrid: hybrid_config } => {
-                let mut hasher = GxHasher::with_seed(123);
-                // Different path/query means different key
-                if hybrid_config.hash_path {
-                    request.uri().path().hash(&mut hasher);
-                }
-                if hybrid_config.hash_query {
-                    if let Some(query) = request.uri().query() {
-                        query.hash(&mut hasher);
-                    }
-                }
-                if hybrid_config.hash_body {
-                    request.body().hash(&mut hasher);
-                }
-                hasher.finish_u128()
-            }
+            CacheConfig::InMemory { in_memory } => in_memory.hash_path,
+            CacheConfig::Hybrid { hybrid } => hybrid.hash_path,
         }
     }
 
+    #[inline]
+    pub fn hash_query(&self) -> bool {
+        match self {
+            CacheConfig::InMemory { in_memory } => in_memory.hash_query,
+            CacheConfig::Hybrid { hybrid } => hybrid.hash_query,
+        }
+    }
+
+    #[inline]
+    pub fn hash_body(&self) -> bool {
+        match self {
+            CacheConfig::InMemory { in_memory } => in_memory.hash_body,
+            CacheConfig::Hybrid { hybrid } => hybrid.hash_body,
+        }
+    }
+
+    /// Create a cache key directly from zero-copy path/query slices (when `hash_body` is false).
+    #[inline]
+    pub fn create_key_from_parts(&self, path: &str, query: Option<&str>) -> u128 {
+        let mut hasher = GxHasher::with_seed(123);
+        if self.hash_path() {
+            path.hash(&mut hasher);
+        }
+        if self.hash_query() {
+            if let Some(q) = query {
+                q.hash(&mut hasher);
+            }
+        }
+        hasher.finish_u128()
+    }
+
+    /// Create a cache key from a request
+    #[inline]
+    pub fn create_key(&self, request: &Request<BufferedBody>) -> u128 {
+        let mut hasher = GxHasher::with_seed(123);
+        if self.hash_path() {
+            request.uri().path().hash(&mut hasher);
+        }
+        if self.hash_query() {
+            if let Some(query) = request.uri().query() {
+                query.hash(&mut hasher);
+            }
+        }
+        if self.hash_body() {
+            request.body().hash(&mut hasher);
+        }
+        hasher.finish_u128()
+    }
+
+    #[inline]
     pub fn ttl_seconds(&self) -> u64 {
         match self {
             CacheConfig::InMemory { in_memory } => in_memory.ttl_seconds,
@@ -189,7 +346,7 @@ mod tests {
             .header(HeaderName::from_static("set-cookie"), HeaderValue::from_static("b=2"))
             .body(BufferedBody::from_body(b"{\"key\":\"value\"}"))
             .unwrap();
-        CachedResponse { insertion_epoch: 1700000000, response }
+        CachedResponse::new(1700000000, response)
     }
 
     #[test]
@@ -213,5 +370,26 @@ mod tests {
         encoded[0] = FORMAT_VERSION + 1;
 
         assert_eq!(CachedResponse::decode(&mut encoded.as_slice()).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn fast_key_matches_request_key() {
+        let config = CacheConfig::InMemory {
+            in_memory: MemoryCache {
+                name: "test".to_string(),
+                hash_path: true,
+                hash_query: true,
+                hash_body: false,
+                ..Default::default()
+            },
+        };
+        for raw in ["/", "/hello", "/a/b?c=1&d=2", "/a?"] {
+            let req = Request::builder().uri(raw).body(BufferedBody::default()).unwrap();
+            let (path, query) = match raw.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (raw, None),
+            };
+            assert_eq!(config.create_key_from_parts(path, query), config.create_key(&req), "mismatch for {raw}");
+        }
     }
 }

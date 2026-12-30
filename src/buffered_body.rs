@@ -84,8 +84,15 @@ fn push_frame<B: Buf>(bufs: &mut BytesMut, trailers: &mut Option<HeaderMap>, fra
 
 impl BufferedBody {
     /// Returns a read-only view of the raw buffered body bytes.
+    #[inline]
     pub fn body_bytes(&self) -> &[u8] {
         self.bufs.as_ref()
+    }
+
+    /// Returns a reference to the underlying shared `Bytes`.
+    #[inline]
+    pub fn as_bytes(&self) -> &Bytes {
+        &self.bufs
     }
 
     pub fn encode(&self, writer: &mut impl Write) -> io::Result<()> {
@@ -158,6 +165,7 @@ impl Body for BufferedBody
     type Data = Bytes;
     type Error = Infallible;
 
+    #[inline]
     fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>)
         -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
     {
@@ -170,6 +178,22 @@ impl Body for BufferedBody
         };
 
         Poll::Ready(Some(Ok(frame)))
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool
+    {
+        self.bufs.is_empty() && self.trailers.is_none()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> hyper::body::SizeHint
+    {
+        if self.trailers.is_none() {
+            hyper::body::SizeHint::with_exact(self.bufs.len() as u64)
+        } else {
+            hyper::body::SizeHint::default()
+        }
     }
 }
 

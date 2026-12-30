@@ -1,5 +1,7 @@
 //! Variables a log line or a response header can use, written `$name` or `${name}`.
-//! Request variables are set before the middlewares run, response variables are computed when rendering.
+//! Request and response variables are resolved lazily when rendering, avoiding per-request allocations.
+
+use std::borrow::Cow;
 
 use hyper::{header::HOST, Request, Response};
 
@@ -23,34 +25,73 @@ pub const FORWARD_TARGET: &str = "$forward_target";
 /// Rendered in place of a variable that has no value.
 pub const UNSET: &str = "-";
 
+#[cfg(test)]
 pub fn set_request_variables(context: &mut CallContext, request: &Request<BufferedBody>) {
     let path = request.uri().path_and_query().map_or_else(|| request.uri().path().to_string(), |p| p.as_str().to_string());
     let host = request.headers().get(HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| request.uri().authority().map(|a| a.to_string()));
-    context.variables.insert(METHOD.to_string(), request.method().to_string());
-    context.variables.insert(PATH_DECODED.to_string(), percent_decode(&path));
-    context.variables.insert(PATH.to_string(), path);
+    context.set_extra_var(METHOD, request.method().to_string());
+    context.set_extra_var(PATH_DECODED, percent_decode(&path));
+    context.set_extra_var(PATH, path);
     if let Some(host) = host {
-        context.variables.insert(HOST_NAME.to_string(), host);
+        context.set_extra_var(HOST_NAME, host);
     }
 }
 
-fn value(name: &str, context: &CallContext, response: &Option<Response<BufferedBody>>) -> Option<String> {
+fn value<'a>(
+    name: &str,
+    context: &'a CallContext,
+    request: Option<&'a Request<BufferedBody>>,
+    response: &Option<Response<BufferedBody>>,
+) -> Option<Cow<'a, str>> {
     let body_len = || response.as_ref().map(|r| r.body().body_bytes().len());
     match name {
-        STATUS => Some(response.as_ref().map_or_else(|| "none".to_string(), |r| r.status().as_u16().to_string())),
-        BODY_BYTES => body_len().map(|len| len.to_string()),
-        BODY_SIZE => body_len().map(human_size),
-        DURATION_MS => Some(context.received_at.elapsed().as_millis().to_string()),
-        cache_status::VARIABLE => Some(context.cache_status().to_string()),
-        cache_status::OUTCOME_VARIABLE => {
-            Some(context.variables.get(name).cloned().unwrap_or_else(|| cache_status::outcome(context.cache_status()).to_string()))
-        }
-        _ => context.variables.get(name).cloned(),
+        METHOD => request
+            .map(|r| Cow::Borrowed(r.method().as_str()))
+            .or_else(|| context.extra_var(METHOD).map(Cow::Borrowed)),
+        PATH => request
+            .map(|r| Cow::Borrowed(r.uri().path_and_query().map_or_else(|| r.uri().path(), |p| p.as_str())))
+            .or_else(|| context.extra_var(PATH).map(Cow::Borrowed)),
+        PATH_DECODED => request
+            .map(|r| {
+                let raw = r.uri().path_and_query().map_or_else(|| r.uri().path(), |p| p.as_str());
+                Cow::Owned(percent_decode(raw))
+            })
+            .or_else(|| context.extra_var(PATH_DECODED).map(Cow::Borrowed)),
+        HOST_NAME => request
+            .and_then(|r| {
+                r.headers()
+                    .get(HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .map(Cow::Borrowed)
+                    .or_else(|| r.uri().authority().map(|a| Cow::Borrowed(a.as_str())))
+            })
+            .or_else(|| context.extra_var(HOST_NAME).map(Cow::Borrowed)),
+        STATUS => Some(response.as_ref().map_or(Cow::Borrowed("none"), |r| Cow::Owned(r.status().as_u16().to_string()))),
+        BODY_BYTES => body_len().map(|len| Cow::Owned(len.to_string())),
+        BODY_SIZE => body_len().map(|len| Cow::Owned(human_size(len))),
+        DURATION_MS => Some(Cow::Owned(context.received_at.elapsed().as_millis().to_string())),
+        cache_status::VARIABLE => Some(Cow::Borrowed(context.cache_status())),
+        cache_status::OUTCOME_VARIABLE => Some(Cow::Borrowed(
+            context
+                .cache_outcome
+                .unwrap_or_else(|| cache_status::outcome(context.cache_status())),
+        )),
+        FORWARD_TARGET => context
+            .forward_target
+            .as_deref()
+            .map(Cow::Borrowed)
+            .or_else(|| context.extra_var(FORWARD_TARGET).map(Cow::Borrowed)),
+        _ => context.extra_var(name).map(Cow::Borrowed),
     }
 }
 
 /// Replaces `$name` (the longest name made of letters, digits and `_`) and `${name}` with their value, or `-` when unset.
-pub fn render(template: &str, context: &CallContext, response: &Option<Response<BufferedBody>>) -> String {
+pub fn render(
+    template: &str,
+    context: &CallContext,
+    request: Option<&Request<BufferedBody>>,
+    response: &Option<Response<BufferedBody>>,
+) -> String {
     let mut rendered = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(dollar) = rest.find('$') {
@@ -66,12 +107,45 @@ pub fn render(template: &str, context: &CallContext, response: &Option<Response<
         if name.is_empty() {
             rendered.push('$');
         } else {
-            rendered.push_str(&value(&format!("${name}"), context, response).unwrap_or_else(|| UNSET.to_string()));
+            let mut key = String::with_capacity(name.len() + 1);
+            key.push('$');
+            key.push_str(name);
+            match value(&key, context, request, response) {
+                Some(v) => rendered.push_str(&v),
+                None => rendered.push_str(UNSET),
+            }
         }
         rest = &after[consumed..];
     }
     rendered.push_str(rest);
     rendered
+}
+
+/// Returns `Some(rendered)` if `template` can be statically resolved for a cache hit
+/// (i.e. contains only literal text and `$cache_status` / `$cache_outcome`).
+pub fn render_static_hit(template: &str) -> Option<String> {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(dollar) = rest.find('$') {
+        rendered.push_str(&rest[..dollar]);
+        let after = &rest[dollar + 1..];
+        let (name, consumed) = match after.strip_prefix('{') {
+            Some(braced) => braced.find('}').map_or(("", 0), |end| (&braced[..end], end + 2)),
+            None => {
+                let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                (&after[..end], end)
+            }
+        };
+        match name {
+            "" => rendered.push('$'),
+            "cache_status" => rendered.push_str(cache_status::HIT),
+            "cache_outcome" => rendered.push_str(cache_status::outcome(cache_status::HIT)),
+            _ => return None,
+        }
+        rest = &after[consumed..];
+    }
+    rendered.push_str(rest);
+    Some(rendered)
 }
 
 fn human_size(bytes: usize) -> String {
@@ -114,7 +188,7 @@ mod tests {
     fn context(variables: &[(&str, &str)]) -> CallContext {
         let mut context = CallContext::default();
         for (name, value) in variables {
-            context.variables.insert(name.to_string(), value.to_string());
+            context.set_extra_var(name, value.to_string());
         }
         context
     }
@@ -123,28 +197,28 @@ mod tests {
     fn longest_name_wins() {
         let context = context(&[(PATH, "/a%2Fb"), (PATH_DECODED, "/a/b")]);
 
-        assert_eq!(render("$path $path_decoded ${path}_decoded", &context, &None), "/a%2Fb /a/b /a%2Fb_decoded");
+        assert_eq!(render("$path $path_decoded ${path}_decoded", &context, None, &None), "/a%2Fb /a/b /a%2Fb_decoded");
     }
 
     #[test]
     fn unknown_and_unset_variables_render_a_dash() {
         let context = context(&[]);
 
-        assert_eq!(render("$nope ${nope} $forward_target $body_bytes", &context, &None), "- - - -");
+        assert_eq!(render("$nope ${nope} $forward_target $body_bytes", &context, None, &None), "- - - -");
     }
 
     #[test]
     fn lone_dollar_stays_literal() {
         let context = context(&[]);
 
-        assert_eq!(render("cost: $ 5, ${ and $", &context, &None), "cost: $ 5, ${ and $");
+        assert_eq!(render("cost: $ 5, ${ and $", &context, None, &None), "cost: $ 5, ${ and $");
     }
 
     #[test]
     fn defaults_without_cache_or_response() {
         let context = context(&[]);
 
-        assert_eq!(render("$cache_status, $cache_outcome, $status", &context, &None), "na, not cached, none");
+        assert_eq!(render("$cache_status, $cache_outcome, $status", &context, None, &None), "na, not cached, none");
     }
 
     #[test]
@@ -152,7 +226,7 @@ mod tests {
         let context = context(&[]);
         let response = Some(Response::builder().status(404).body(BufferedBody::from_body(&[0u8; 3482])).unwrap());
 
-        assert_eq!(render("$status $body_bytes $body_size", &context, &response), "404 3482 3.4 KiB");
+        assert_eq!(render("$status $body_bytes $body_size", &context, None, &response), "404 3482 3.4 KiB");
     }
 
     #[test]
@@ -175,6 +249,6 @@ mod tests {
         let request = Request::builder().method("GET").uri("/o/a%2Fb?x=1").header(HOST, "cache:8080").body(BufferedBody::default()).unwrap();
         set_request_variables(&mut context, &request);
 
-        assert_eq!(render("$method $host $path $path_decoded", &context, &None), "GET cache:8080 /o/a%2Fb?x=1 /o/a/b?x=1");
+        assert_eq!(render("$method $host $path $path_decoded", &context, Some(&request), &None), "GET cache:8080 /o/a%2Fb?x=1 /o/a/b?x=1");
     }
 }

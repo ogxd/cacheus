@@ -35,6 +35,19 @@ impl Condition {
             Condition::Not { not } => !not.evaluate_with_response(request, response),
         }
     }
+
+    /// Evaluates request-time conditions directly on zero-copy `httparse` slices.
+    #[inline]
+    pub fn evaluate_raw(&self, path_and_query: &str, headers: &[httparse::Header<'_>]) -> bool {
+        match self {
+            Condition::HeaderExists { header_exists } => headers.iter().any(|h| h.name.eq_ignore_ascii_case(header_exists)),
+            Condition::PathContains { path_contains } => contains_wildcard(path_and_query, path_contains),
+            Condition::All { all } => all.iter().all(|c| c.evaluate_raw(path_and_query, headers)),
+            Condition::Any { any } => any.iter().any(|c| c.evaluate_raw(path_and_query, headers)),
+            Condition::Not { not } => !not.evaluate_raw(path_and_query, headers),
+            Condition::StatusCodeIs { .. } => true,
+        }
+    }
 }
 
 fn contains_wildcard(text: &str, pattern: &str) -> bool {

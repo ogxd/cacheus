@@ -44,6 +44,8 @@ harness = false
 
 [dependencies]
 hyper = { version = "1.2", features = ["full"] }
+httparse = "1"
+parking_lot = "0.12"
 hyper-tls = { version = "0.6.0" }
 tokio = { version = "1", features = ["full"] }
 bytes = "1.0"
@@ -74,3 +76,7 @@ tempfile = "3"
 
 [build-dependencies]
 tonic-prost-build = "0.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

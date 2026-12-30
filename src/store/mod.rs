@@ -4,13 +4,14 @@ mod memory;
 mod retry;
 
 use std::io::BufReader;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use tokio::task::JoinHandle;
 
 use crate::config::cache::CachedResponse;
 use disk::DiskStore;
-use memory::MemoryLru;
+use memory::ShardedMemory;
 pub use inflight::{wait, FetchGuard, InflightTracker, Join};
 pub use retry::RetryTracker;
 
@@ -18,7 +19,9 @@ pub use retry::RetryTracker;
 pub struct CacheStore
 {
     name: String,
-    memory: Mutex<MemoryLru<CachedResponse>>,
+    memory: ShardedMemory<CachedResponse>,
+    /// Incremented on every in-memory write/eviction so per-connection L0 slots stay coherent.
+    version: AtomicU64,
     disk: Option<Arc<DiskStore>>,
     // Concurrent misses after a restart would otherwise each load the same large entry in memory
     disk_load: tokio::sync::Mutex<()>,
@@ -32,7 +35,8 @@ impl CacheStore
     {
         Self {
             name: name.to_string(),
-            memory: Mutex::new(MemoryLru::new(memory_size_bytes)),
+            memory: ShardedMemory::new(memory_size_bytes),
+            version: AtomicU64::new(1),
             disk: None,
             disk_load: tokio::sync::Mutex::new(()),
             retry: RetryTracker::default(),
@@ -52,12 +56,19 @@ impl CacheStore
         };
         Self {
             name: name.to_string(),
-            memory: Mutex::new(MemoryLru::new(memory_size_bytes)),
+            memory: ShardedMemory::new(memory_size_bytes),
+            version: AtomicU64::new(1),
             disk,
             disk_load: tokio::sync::Mutex::new(()),
             retry: RetryTracker::default(),
             inflight: InflightTracker::default(),
         }
+    }
+
+    #[inline]
+    pub fn version(&self) -> u64
+    {
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn retry(&self) -> &RetryTracker
@@ -70,16 +81,23 @@ impl CacheStore
         &self.inflight
     }
 
+    /// Synchronous in-memory lookup without awaiting.
+    #[inline]
+    pub fn get_memory(&self, key: u128) -> Option<Arc<CachedResponse>>
+    {
+        self.memory.get(key)
+    }
+
     /// Returns the entry from memory, or loads it from disk into memory.
     pub async fn get(&self, key: u128) -> Option<Arc<CachedResponse>>
     {
-        if let Some(entry) = self.memory.lock().unwrap().get(key) {
+        if let Some(entry) = self.memory.get(key) {
             return Some(entry);
         }
 
         let disk = self.disk.clone()?;
         let _disk_load = self.disk_load.lock().await;
-        if let Some(entry) = self.memory.lock().unwrap().get(key) {
+        if let Some(entry) = self.memory.get(key) {
             return Some(entry);
         }
         let loaded = tokio::task::spawn_blocking(move || -> std::io::Result<Option<CachedResponse>> {
@@ -133,7 +151,9 @@ impl CacheStore
     fn insert_in_memory(&self, key: u128, entry: Arc<CachedResponse>)
     {
         let size = entry.size();
-        if !self.memory.lock().unwrap().insert(key, entry, size) {
+        if self.memory.insert(key, entry, size) {
+            self.version.fetch_add(1, Ordering::Release);
+        } else {
             warn!("Cache '{}': entry {:032x} of {} bytes exceeds the memory capacity and is not kept in memory", self.name, key, size);
         }
     }
@@ -151,10 +171,7 @@ mod tests
 
     fn entry(body: &[u8]) -> CachedResponse
     {
-        CachedResponse {
-            insertion_epoch: 1,
-            response: Response::builder().status(200).body(BufferedBody::from_body(body)).unwrap(),
-        }
+        CachedResponse::new(1, Response::builder().status(200).body(BufferedBody::from_body(body)).unwrap())
     }
 
     fn store_at(path: &std::path::Path) -> CacheStore
@@ -173,7 +190,7 @@ mod tests
         let loaded = restarted.get(1).await.expect("Entry should be loaded from disk");
 
         assert_eq!(loaded.response.body().body_bytes(), body.as_slice());
-        assert!(restarted.memory.lock().unwrap().get(1).is_some(), "Loaded entry should be kept in memory");
+        assert!(restarted.memory.get(1).is_some(), "Loaded entry should be kept in memory");
     }
 
     #[tokio::test]

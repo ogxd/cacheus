@@ -3,7 +3,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 use hyper::{header::{HeaderName, HeaderValue}, Request, Response, Uri};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
-use crate::{CallContext, buffered_body::BufferedBody, cache_status, config::{cache::{CacheConfig, CachedResponse}, conditions::Condition}, store::{self, CacheStore, Join}, variables};
+use crate::{CallContext, buffered_body::BufferedBody, cache_status, clock, config::{cache::{CacheConfig, CachedResponse}, conditions::Condition}, store::{self, CacheStore, Join}, variables};
 use reqwest as rw;
 
 trait Middleware {
@@ -102,25 +102,31 @@ impl CacheMiddleware {
         Duration::from_secs(self.retry_delay_seconds)
     }
 
-    fn set_status(context: &mut CallContext, status: &str) {
-        context.variables.insert(cache_status::VARIABLE.to_string(), status.to_string());
+    fn set_status(context: &mut CallContext, status: &'static str) {
+        context.cache_status = Some(status);
     }
 
-    fn set_outcome(context: &mut CallContext, outcome: &str) {
-        context.variables.insert(cache_status::OUTCOME_VARIABLE.to_string(), outcome.to_string());
+    fn set_outcome(context: &mut CallContext, outcome: &'static str) {
+        context.cache_outcome = Some(outcome);
     }
 
     fn has_status(context: &CallContext, status: &str) -> bool {
-        context.variables.get(cache_status::VARIABLE).is_some_and(|v| v == status)
+        context.cache_status == Some(status)
     }
 
     fn served_from_cache(context: &CallContext) -> bool {
-        [cache_status::HIT, cache_status::STALE, cache_status::DELAYED, cache_status::COALESCED].iter().any(|status| Self::has_status(context, status))
+        matches!(
+            context.cache_status,
+            Some(cache_status::HIT | cache_status::STALE | cache_status::DELAYED | cache_status::COALESCED)
+        )
     }
 
     async fn fresh_entry(cache_config: &CacheConfig, cache_instance: &CacheStore, key: u128) -> Option<Response<BufferedBody>> {
-        let cached_response = cache_instance.get(key).await?;
-        let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let cached_response = match cache_instance.get_memory(key) {
+            Some(entry) => entry,
+            None => cache_instance.get(key).await?,
+        };
+        let current_epoch = clock::now_epoch_secs();
         (current_epoch.saturating_sub(cached_response.insertion_epoch) <= cache_config.ttl_seconds()).then(|| cached_response.response.clone())
     }
 
@@ -179,7 +185,11 @@ impl Middleware for CacheMiddleware {
             return None;
         };
         let key = cache_config.create_key(&request);
-        let Some(cached_response) = cache_instance.get(key).await else {
+        let cached_opt = match cache_instance.get_memory(key) {
+            Some(entry) => Some(entry),
+            None => cache_instance.get(key).await,
+        };
+        let Some(cached_response) = cached_opt else {
             if cache_instance.retry().is_delayed(key) {
                 let response = cache_instance.retry().failed_response(key).unwrap_or_else(|| self.unreachable_response());
                 Self::set_status(context, cache_status::DELAYED);
@@ -192,7 +202,7 @@ impl Middleware for CacheMiddleware {
             return None;
         };
 
-        let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let current_epoch = clock::now_epoch_secs();
         if current_epoch.saturating_sub(cached_response.insertion_epoch) <= cache_config.ttl_seconds() {
             Self::set_status(context, cache_status::HIT);
             return Some(cached_response.response.clone());
@@ -245,8 +255,8 @@ impl Middleware for CacheMiddleware {
             }
             return;
         }
-        let insertion_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        cache_instance.insert(key, CachedResponse { insertion_epoch: insertion_epoch, response: response.clone().unwrap() });
+        let insertion_epoch = clock::now_epoch_secs();
+        cache_instance.insert(key, CachedResponse::new(insertion_epoch, response.clone().unwrap()));
         if let Some(fetch) = context.fetch.take() {
             fetch.publish(response.clone());
         }
@@ -345,7 +355,7 @@ impl Middleware for Forward {
             .build()
             .expect("Failed to build target URI");
 
-        context.variables.insert(variables::FORWARD_TARGET.to_string(), target_uri.to_string());
+        context.forward_target = Some(target_uri.to_string());
 
         // Build reqwest request
         let url = target_uri.to_string();
@@ -423,7 +433,7 @@ impl Middleware for AddHeader {
         if !self.when.as_ref().is_none_or(|w| w.evaluate_with_response(&request, &response)) {
             return;
         }
-        let value = variables::render(&self.value, _context, response);
+        let value = variables::render(&self.value, _context, Some(request), response);
         if let Some(response) = response {
             // Insert the header
             response.headers_mut().insert(
@@ -470,11 +480,15 @@ pub struct Log {
 impl Middleware for Log {
 
     async fn on_response(&self, _context: &mut CallContext, request: &Request<BufferedBody>, response: &mut Option<Response<BufferedBody>>) {
+        let level = log::Level::from_str(self.level.as_str()).unwrap_or(log::Level::Info);
+        if !log::log_enabled!(level) {
+            return;
+        }
         if !self.when.as_ref().is_none_or(|w| w.evaluate_with_response(&request, &response)) {
             return;
         }
-        let value = variables::render(&self.value, _context, response);
-        log::log!(log::Level::from_str(self.level.as_str()).unwrap_or(log::Level::Info), "{}", value);
+        let value = variables::render(&self.value, _context, Some(request), response);
+        log::log!(level, "{}", value);
     }
 }
 
@@ -541,14 +555,14 @@ mod tests {
         middleware.on_response(&mut call_context, &request, &mut remote_response).await;
 
         assert!(cache_response.is_none());
-        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::MISS));
+        assert_eq!(call_context.cache_status, Some(cache_status::MISS));
 
         // Call middleware second, expecting a hit
         let mut cache_response = middleware.on_request(&mut call_context, &mut request).await;
         assert!(cache_response.is_some());
         middleware.on_response(&mut call_context, &request, &mut cache_response).await;
 
-        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::HIT));
+        assert_eq!(call_context.cache_status, Some(cache_status::HIT));
 
         // Wait for 3s, then entry should be stale
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -559,14 +573,14 @@ mod tests {
 
         assert!(cache_response.is_none(), "Expected no response from cache since entry is stale");
         assert!(stale_response.is_some(), "Expected stale response to be returned");
-        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::STALE));
+        assert_eq!(call_context.cache_status, Some(cache_status::STALE));
 
         // Call again, but now the remote call is successful, so we should cache the new response and get a miss
         let cache_response = middleware.on_request(&mut call_context, &mut request).await;
         middleware.on_response(&mut call_context, &request, &mut remote_response).await;
 
         assert!(cache_response.is_none(), "Expected no response from cache since entry is stale");
-        assert_eq!(call_context.variables.get(cache_status::VARIABLE).map(String::as_str), Some(cache_status::MISS));
+        assert_eq!(call_context.cache_status, Some(cache_status::MISS));
     }
 
     const TRUNCATED_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
