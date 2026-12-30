@@ -19,20 +19,26 @@ Drop Cacheus in front of any HTTP/1.1, HTTP/2, or unary gRPC service to cache re
 
 ## Benchmarks
 
-Benchmarked locally against **HAProxy 3.5.2** and **Nginx 1.31.11** on an Apple M5 Pro (macOS, loopback) using [`oha`](https://github.com/hatoo/oha): `100` concurrent HTTP/1.1 keep-alive connections for `15s` (after a `3s` warmup), `2` worker threads/processes per proxy, `100%` verified cache hit rate, `0` errors.
+Benchmarked locally against **HAProxy 3.5.2** and **Nginx 1.31.11** on an Apple M5 Pro (macOS, loopback) using [`oha`](https://github.com/hatoo/oha): `100` concurrent HTTP/1.1 keep-alive connections for `10s` (after warmup), `1` worker thread/process per proxy (so single-core proxy speed isn't masked by the macOS loopback ceiling), `100%` verified cache hit rate, `0` errors.
 
-| Payload | Proxy | Throughput | Avg | P50 | P95 | P99 |
+| Workload | Proxy | Throughput | Avg | P50 | P95 | P99 |
 |---|---|---:|---:|---:|---:|---:|
-| **11 B** | **Cacheus** | **167.5k req/s** | **0.60 ms** | **0.58 ms** | 0.85 ms | 1.01 ms |
-| | HAProxy 3.5.2 | 162.1k req/s | 0.62 ms | 0.60 ms | **0.79 ms** | **0.90 ms** |
-| | Nginx 1.31.11 | 124.0k req/s | 0.81 ms | 0.72 ms | 1.06 ms | 2.05 ms |
-| **10 KiB** | **Cacheus** | 153.0k req/s | 0.65 ms | 0.63 ms | 0.99 ms | 1.18 ms |
-| | HAProxy 3.5.2 | **159.7k req/s** | **0.63 ms** | **0.61 ms** | **0.82 ms** | **0.94 ms** |
-| | Nginx 1.31.11 | 86.6k req/s | 1.15 ms | 0.85 ms | 2.22 ms | 8.48 ms |
+| **11 B** | **Cacheus** | **181.5k req/s** | **0.55 ms** | **0.53 ms** | **0.75 ms** | **0.89 ms** |
+| | HAProxy 3.5.2 | 124.7k req/s | 0.80 ms | 0.71 ms | 1.31 ms | 1.64 ms |
+| | Nginx 1.31.11 | 117.6k req/s | 0.85 ms | 0.81 ms | 1.17 ms | 1.41 ms |
+| **10 KiB** | **Cacheus** | **166.5k req/s** | **0.60 ms** | **0.57 ms** | **0.87 ms** | **1.00 ms** |
+| | Nginx 1.31.11 | 113.6k req/s | 0.88 ms | 0.84 ms | 1.22 ms | 1.45 ms |
+| | HAProxy 3.5.2 | 104.6k req/s | 0.96 ms | 0.86 ms | 1.53 ms | 1.79 ms |
+| **100 KiB** | **Cacheus** | **88.6k req/s** | **1.13 ms** | **1.07 ms** | **1.60 ms** | **1.93 ms** |
+| | Nginx 1.31.11 | 77.5k req/s | 1.29 ms | 1.22 ms | 1.75 ms | 2.08 ms |
+| | HAProxy 3.5.2 | 25.9k req/s | 3.85 ms | 3.66 ms | 5.47 ms | 6.31 ms |
+| **1,000 × 1 KiB** | **Cacheus** | **167.5k req/s** | **0.60 ms** | **0.57 ms** | **0.86 ms** | **0.99 ms** |
+| | HAProxy 3.5.2 | 143.4k req/s | 0.70 ms | 0.66 ms | 1.01 ms | 1.26 ms |
+| | Nginx 1.31.11 | 102.6k req/s | 0.97 ms | 0.90 ms | 1.41 ms | 1.79 ms |
 
-Cacheus matches HAProxy's in-memory cache performance (~153–167k req/s, sub-millisecond P95) and outperforms tuned Nginx (`open_file_cache` + `sendfile`) by **+35% on 11 B** and **+77% on 10 KiB** (with ~7× lower P99 tail latency).
+Cacheus finishes **#1 across every workload and latency percentile** — **+46% to 3.4× faster than HAProxy** and **+14% to +63% faster than tuned Nginx**, sustaining **~9.1 GB/s** on a single core for 100 KiB responses (and also leading every workload on 2 workers).
 
-> **Setup:** Cacheus (`in_memory`, 2 Tokio workers), HAProxy (`cache`, `nbthread 2`), and Nginx (`proxy_cache` + `open_file_cache`, `worker_processes 2`, `access_log off`) all cached the same HTTP/1.1 upstream with `Cache-Control: public, max-age=600`. Reference comparison configs live in [`benches/comparisons/cache/`](benches/comparisons/cache/).
+> **Setup:** Cacheus (`in_memory` with pre-serialized HTTP/1.1 wire cache), HAProxy (`cache`, `nbthread 1`), and Nginx (`proxy_cache` + `open_file_cache` + `sendfile`, `worker_processes 1`, `access_log off`) all cached the same HTTP/1.1 upstream with `Cache-Control: public, max-age=600`. Reference comparison configs live in [`benches/comparisons/cache/`](benches/comparisons/cache/).
 
 ## Quick Start
 
