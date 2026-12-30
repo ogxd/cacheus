@@ -45,6 +45,14 @@ caches:
       hash_path: true
       hash_query: true
       hash_body: false
+  # Also writes each entry to a file under `path`, so the cache survives a restart when `path` is a persistent volume.
+  # A stale entry is still served when the target fails.
+  - hybrid:
+      name: persisted_files
+      path: /var/cache/cacheus
+      memory_size_bytes: 268435456
+      disk_size_bytes: 1073741824
+      ttl_seconds: 86400
 ```
 
 Call google.com through Cacheus:

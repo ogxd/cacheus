@@ -2,12 +2,14 @@
 extern crate log;
 
 mod buffered_body;
+mod codec;
 // mod caches;
 mod collections;
 // pub mod config;
 pub mod config;
 mod executor;
 mod metrics;
+mod store;
 // mod server;
 
 use std::collections::HashMap;
@@ -22,7 +24,6 @@ pub use config::{Configuration, MiddlewareEnum};
 use buffered_body::BufferedBody;
 use executor::TokioExecutor;
 use futures::join;
-use gxhash::GxBuildHasher;
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
@@ -32,19 +33,17 @@ use hyper_tls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioIo;
 use log::LevelFilter;
-use postcard::fixint::le;
 use serde::de::StdError;
 use metrics::Metrics;
 use simplelog::{ColorChoice, CombinedLogger, Config, TermLogger, TerminalMode};
 use tokio::net::TcpListener;
-use foyer::HybridCache;
-use crate::config::cache::CachedResponse;
 use crate::config::CacheConfig;
+use store::CacheStore;
 
 pub struct CacheusServer
 {
     configuration: Configuration,
-    caches: Arc<HashMap<String, (CacheConfig, HybridCache<u128, CachedResponse, GxBuildHasher>)>>,
+    caches: Arc<HashMap<String, (CacheConfig, CacheStore)>>,
     metrics: Metrics,
 }
 
@@ -81,7 +80,7 @@ impl CacheusServer
 
         // Initialize caches from configuration
         for cache in &configuration.caches {
-            cache.add_cache(&mut caches).await;
+            cache.add_cache(&mut caches);
         }
         
         let mut server = CacheusServer {
@@ -264,7 +263,7 @@ impl CacheusServer
 pub struct CallContext {
     variables: HashMap<String, String>,
     stale_response: Option<Response<BufferedBody>>,
-    caches: Arc<HashMap<String, (CacheConfig, HybridCache<u128, CachedResponse, GxBuildHasher>)>>,
+    caches: Arc<HashMap<String, (CacheConfig, CacheStore)>>,
 }
 
 struct CacheusError

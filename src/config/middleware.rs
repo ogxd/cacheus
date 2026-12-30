@@ -3,7 +3,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 use hyper::{header::{HeaderName, HeaderValue}, Request, Response, Uri};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
-use crate::{CallContext, buffered_body::BufferedBody, config::{CacheConfig, cache::CachedResponse, conditions::Condition}};
+use crate::{CallContext, buffered_body::BufferedBody, config::{cache::CachedResponse, conditions::Condition}};
 use reqwest as rw;
 
 trait Middleware {
@@ -101,35 +101,23 @@ impl Middleware for CacheMiddleware {
         }
         if let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) {
             let key = cache_config.create_key(&request);
-            match cache_instance.get(&key).await {
-                Err(e) => {
-                    log::error!("Cache lookup error for key {:?}: {:?}", key, e);
-                    // Error during lookup, treat as miss
+            match cache_instance.get(key).await {
+                None => {
                     context.variables.insert("$cache_status".to_string(), "miss".to_string());
                 },
-                Ok(cached_response) => match cached_response {
-                    None => {
-                        // True cache miss
+                Some(cached_response) => {
+                    let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                    if current_epoch.saturating_sub(cached_response.insertion_epoch) > cache_config.ttl_seconds() {
+                        // Stale entry! We keep it in case we need it later
+                        context.stale_response.replace(cached_response.response.clone());
+                        // Stale is considered a miss in the context of the a fresh lookup
                         context.variables.insert("$cache_status".to_string(), "miss".to_string());
-                    },
-                    Some(cached_response) => {
-                        let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-                        let ttl_seconds = match cache_config {
-                            CacheConfig::InMemory { in_memory } => in_memory.ttl_seconds,
-                            CacheConfig::Hybrid { hybrid } => hybrid.ttl_seconds
-                        };
-                        if current_epoch - cached_response.value().insertion_epoch > ttl_seconds {
-                            // Stale entry! We keep it in case we need it later
-                            context.stale_response.replace(cached_response.value().response.clone());
-                            // Stale is considered a miss in the context of the a fresh lookup
-                            context.variables.insert("$cache_status".to_string(), "miss".to_string());
-                        }
-                        else
-                        {
-                            // Cache hit!
-                            context.variables.insert("$cache_status".to_string(), "hit".to_string());
-                            return Some(cached_response.value().response.clone());
-                        }
+                    }
+                    else
+                    {
+                        // Cache hit!
+                        context.variables.insert("$cache_status".to_string(), "hit".to_string());
+                        return Some(cached_response.response.clone());
                     }
                 }
             }
@@ -403,6 +391,7 @@ mod tests {
     use simplelog::{ColorChoice, CombinedLogger, Config, TermLogger, TerminalMode};
 
     use super::*;
+    use crate::config::CacheConfig;
 
     #[tokio::test]
     async fn test_cache_middleware() {
@@ -426,11 +415,12 @@ mod tests {
         let mut caches = std::collections::HashMap::new();
         let cache_config = CacheConfig::InMemory { in_memory: crate::config::cache::MemoryCache {
                 name: "test_cache".to_string(),
+                memory_size_bytes: 1024,
                 ttl_seconds: 2,
                 ..Default::default()
             }
         };
-        cache_config.add_cache(&mut caches).await;
+        cache_config.add_cache(&mut caches);
         assert!(caches.contains_key("test_cache"));
 
         // Create call context

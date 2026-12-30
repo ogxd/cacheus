@@ -1,14 +1,15 @@
-use std::io::{Read, Write};
-use std::sync::Arc;
-use std::{collections::HashMap};
+use std::io::{self, ErrorKind, Read, Write};
+use std::collections::HashMap;
 use std::hash::Hash;
-use gxhash::{GxBuildHasher, GxHasher};
+use gxhash::GxHasher;
 use serde::{Serialize, Deserialize};
 use serde_inline_default::serde_inline_default;
 use crate::buffered_body::BufferedBody;
-// use crate::{lru, ShardedCache};
-use foyer::{*};
-use hyper::{HeaderMap, Request, Response, StatusCode};
+use crate::codec;
+use crate::store::CacheStore;
+use hyper::{Request, Response, StatusCode};
+
+const FORMAT_VERSION: u8 = 1;
 
 /// Cache configuration types
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -27,9 +28,6 @@ pub enum CacheConfig {
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct MemoryCache {
     pub name: String,
-
-    #[serde_inline_default(8)]
-    pub shards: usize,
 
     #[serde_inline_default(128 * 1024 * 1024)]
     pub memory_size_bytes: usize,
@@ -58,10 +56,7 @@ pub struct HybridCacheConfig {
     pub memory_size_bytes: usize,
 
     #[serde_inline_default(128 * 1024 * 1024)]
-    pub disk_size_bytes: usize,
-
-    #[serde_inline_default(8)]
-    pub shards: usize,
+    pub disk_size_bytes: u64,
 
     #[serde_inline_default(3600)]
     pub ttl_seconds: u64,
@@ -82,101 +77,36 @@ pub struct CachedResponse {
     pub response: Response<BufferedBody>,
 }
 
-impl foyer::Code for CachedResponse {
-    fn encode(&self, writer: &mut impl Write) -> std::result::Result<(), foyer::CodeError> {
-        // Serialize status code (2 bytes)
-        let status = self.response.status().as_u16();
-        writer.write_all(&status.to_le_bytes())?;
-
-        // Serialize headers
-        let headers = self.response.headers();
-        let header_count = headers.len() as u32;
-        writer.write_all(&header_count.to_le_bytes())?;
-        for (name, value) in headers.iter() {
-            let name_bytes = name.as_str().as_bytes();
-            let value_bytes = value.as_bytes();
-
-            writer.write_all(&(name_bytes.len() as u32).to_le_bytes())?;
-            writer.write_all(name_bytes)?;
-            writer.write_all(&(value_bytes.len() as u32).to_le_bytes())?;
-            writer.write_all(value_bytes)?;
-        }
-
-        // Serialize body
-        let body_bytes = self.response.body().to_bytes();
-        writer.write_all(&(body_bytes.len() as u64).to_le_bytes())?;
-        writer.write_all(&body_bytes)?;
-
-        // Serialize insertion epoch (8 bytes)
-        writer.write_all(&self.insertion_epoch.to_le_bytes())?;
-
-        Ok(())
+impl CachedResponse {
+    pub fn encode(&self, writer: &mut impl Write) -> io::Result<()> {
+        codec::write_u8(writer, FORMAT_VERSION)?;
+        codec::write_u64(writer, self.insertion_epoch)?;
+        codec::write_u16(writer, self.response.status().as_u16())?;
+        codec::write_headers(writer, self.response.headers())?;
+        self.response.body().encode(writer)
     }
 
-    fn decode(reader: &mut impl Read) -> std::result::Result<CachedResponse, foyer::CodeError> {
-        // Deserialize status code (2 bytes)
-        let mut buf2 = [0u8; 2];
-        reader.read_exact(&mut buf2)?;
-        let status = StatusCode::from_u16(u16::from_le_bytes(buf2)).map_err(|_| foyer::CodeError::Other("Could not decode status code".into()))?;
-
-        // Deserialize headers
-        let mut buf4 = [0u8; 4];
-        reader.read_exact(&mut buf4)?;
-        let header_count = u32::from_le_bytes(buf4);
-
-        let mut headers = HeaderMap::new();
-        for _ in 0..header_count {
-            reader.read_exact(&mut buf4)?;
-            let name_len = u32::from_le_bytes(buf4) as usize;
-            let mut name_buf = vec![0u8; name_len];
-            reader.read_exact(&mut name_buf)?;
-            let name = String::from_utf8(name_buf).map_err(|_| foyer::CodeError::Other("Could not decode header name".into()))?;
-
-            reader.read_exact(&mut buf4)?;
-            let value_len = u32::from_le_bytes(buf4) as usize;
-            let mut value_buf = vec![0u8; value_len];
-            reader.read_exact(&mut value_buf)?;
-            headers.insert(
-                hyper::header::HeaderName::try_from(name).map_err(|_| foyer::CodeError::Other("Could not decode header name".into()))?,
-                hyper::header::HeaderValue::from_bytes(&value_buf).map_err(|_| foyer::CodeError::Other("Could not decode header value".into()))?,
-            );
+    pub fn decode(reader: &mut impl Read) -> io::Result<CachedResponse> {
+        let version = codec::read_u8(reader)?;
+        if version != FORMAT_VERSION {
+            return Err(io::Error::new(ErrorKind::InvalidData, format!("Unsupported format version {}", version)));
         }
+        let insertion_epoch = codec::read_u64(reader)?;
+        let status = StatusCode::from_u16(codec::read_u16(reader)?).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        let headers = codec::read_headers(reader)?;
+        let body = BufferedBody::decode(reader)?;
 
-        // Deserialize body
-        let mut buf8 = [0u8; 8];
-        reader.read_exact(&mut buf8)?;
-        let body_len = u64::from_le_bytes(buf8);
-
-        let mut body_buf = vec![0u8; body_len as usize];
-        reader.read_exact(&mut body_buf)?;
-
-        let buffered = BufferedBody::from_bytes(&body_buf);
-
-        // Deserialize insertion epoch (8 bytes)
-        let mut insertion_epoch_buf = [0u8; size_of::<u64>()];
-        reader.read_exact(&mut insertion_epoch_buf)?;
-        let insertion_epoch = u64::from_le_bytes(insertion_epoch_buf);
-
-        // Reconstruct response
-        let mut response = Response::builder()
-            .status(status)
-            .body(buffered)
-            .map_err(|_| foyer::CodeError::Other("Could not decode body".into()))?;
-
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
         *response.headers_mut() = headers;
-
-        Ok(Self { insertion_epoch: insertion_epoch, response })
+        Ok(Self { insertion_epoch, response })
     }
 
-    fn estimated_size(&self) -> usize {
-        let body_len = self.response.body().to_bytes().len();
-        let headers_len: usize = self.response.headers().iter().map(|(k, v) | 4 /* name size */ + k.as_str().as_bytes().len() /* name bytes */ + 4 /* value size */ + v.as_bytes().len() /* value bytes */).sum();
-        2 /* status code */
-        + 4 /* headers count */
-        + headers_len /* headers */
-        + 8 /* body size */
-        + body_len /* body */
-        + 8 /* insertion epoch */
+    /// Approximate memory footprint of the entry, in bytes.
+    pub fn size(&self) -> usize {
+        let headers_size: usize = self.response.headers().iter().map(|(k, v)| k.as_str().len() + v.len()).sum();
+        let trailers_size: usize = self.response.body().trailers().map_or(0, |t| t.iter().map(|(k, v)| k.as_str().len() + v.len()).sum());
+        self.response.body().body_bytes().len() + headers_size + trailers_size
     }
 }
 
@@ -219,44 +149,28 @@ impl CacheConfig {
         }
     }
 
-    /// Add cache to the provided cache map
-    pub async fn add_cache(&self, caches: &mut HashMap<String, (CacheConfig, HybridCache<u128, CachedResponse, GxBuildHasher>)>) {
+    pub fn ttl_seconds(&self) -> u64 {
+        match self {
+            CacheConfig::InMemory { in_memory } => in_memory.ttl_seconds,
+            CacheConfig::Hybrid { hybrid } => hybrid.ttl_seconds,
+        }
+    }
 
+    /// Add cache to the provided cache map
+    pub fn add_cache(&self, caches: &mut HashMap<String, (CacheConfig, CacheStore)>) {
         match self {
             CacheConfig::InMemory { in_memory } => {
-               let cache = HybridCacheBuilder::new()
-                    .with_name(in_memory.name.clone())
-                    .with_flush_on_close(true)
-                    .with_policy(foyer::HybridCachePolicy::WriteOnInsertion)
-                    .memory(in_memory.memory_size_bytes)
-                    .with_hash_builder(gxhash::GxBuildHasher::with_seed(123))
-                    .storage(Engine::Large)
-                    .with_admission_picker(Arc::new(foyer::RejectAllPicker::default()))
-                    .build()
-                    .await
-                    .unwrap();
-
-                caches.insert(in_memory.name.clone(), (self.clone(), cache));
+                let store = CacheStore::in_memory(&in_memory.name, in_memory.memory_size_bytes);
+                caches.insert(in_memory.name.clone(), (self.clone(), store));
             },
             CacheConfig::Hybrid { hybrid: hybrid_config } => {
-                let hybrid = HybridCacheBuilder::new()
-                    .with_name(hybrid_config.name.clone())
-                    .with_flush_on_close(true)
-                    .with_policy(foyer::HybridCachePolicy::WriteOnInsertion)
-                    .memory(hybrid_config.memory_size_bytes)
-                    .with_hash_builder(gxhash::GxBuildHasher::with_seed(123))
-                    .storage(Engine::Large)
-                    .with_admission_picker(Arc::new(foyer::AdmitAllPicker::default()))
-                    .with_device_options(
-                        DirectFsDeviceOptions::new(hybrid_config.path.clone()).with_capacity(hybrid_config.disk_size_bytes),
-                    )
-                    .with_flush(true)
-                    .with_recover_mode(foyer::RecoverMode::Quiet)
-                    .build()
-                    .await
-                    .unwrap();
-
-                caches.insert(hybrid_config.name.clone(), (self.clone(), hybrid));
+                let store = CacheStore::hybrid(
+                    &hybrid_config.name,
+                    hybrid_config.memory_size_bytes,
+                    &hybrid_config.path,
+                    hybrid_config.disk_size_bytes,
+                );
+                caches.insert(hybrid_config.name.clone(), (self.clone(), store));
             }
         }
     }
@@ -265,50 +179,39 @@ impl CacheConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
-    use hyper::{Response, header::{HeaderMap, HeaderName, HeaderValue}};
-    use foyer::Code;
+    use hyper::{Response, header::{HeaderName, HeaderValue}};
 
-    #[test]
-    fn test_encode_decode_roundtrip() {
-        // Prepare test response
-        let mut headers = HeaderMap::new();
-        headers.insert(HeaderName::from_static("content-type"), HeaderValue::from_static("application/json"));
-        headers.insert(HeaderName::from_static("x-test"), HeaderValue::from_static("123"));
-
-        let body_bytes = b"{\"key\":\"value\"}";
-        let body = BufferedBody::from_body(body_bytes);
-
+    fn cached_response() -> CachedResponse {
         let response = Response::builder()
             .status(200)
-            .body(body)
+            .header(HeaderName::from_static("content-type"), HeaderValue::from_static("application/json"))
+            .header(HeaderName::from_static("set-cookie"), HeaderValue::from_static("a=1"))
+            .header(HeaderName::from_static("set-cookie"), HeaderValue::from_static("b=2"))
+            .body(BufferedBody::from_body(b"{\"key\":\"value\"}"))
             .unwrap();
+        CachedResponse { insertion_epoch: 1700000000, response }
+    }
 
-        let cached = CachedResponse {
-            insertion_epoch: 0,
-            response,
-        };
+    #[test]
+    fn encode_decode_roundtrip() {
+        let cached = cached_response();
 
-        // Encode
         let mut encoded = Vec::new();
         cached.encode(&mut encoded).unwrap();
+        let decoded = CachedResponse::decode(&mut encoded.as_slice()).unwrap();
 
-        // Decode
-        let mut cursor = Cursor::new(encoded);
-        let decoded = CachedResponse::decode(&mut cursor).unwrap();
-
-        // Assertions
         assert_eq!(decoded.insertion_epoch, cached.insertion_epoch);
         assert_eq!(decoded.response.status(), cached.response.status());
-        assert_eq!(decoded.response.headers().len(), cached.response.headers().len());
+        assert_eq!(decoded.response.headers(), cached.response.headers());
+        assert_eq!(decoded.response.body().body_bytes(), cached.response.body().body_bytes());
+    }
 
-        for (k, v) in cached.response.headers().iter() {
-            assert_eq!(decoded.response.headers().get(k).unwrap(), v);
-        }
+    #[test]
+    fn decode_rejects_unknown_format_version() {
+        let mut encoded = Vec::new();
+        cached_response().encode(&mut encoded).unwrap();
+        encoded[0] = FORMAT_VERSION + 1;
 
-        assert_eq!(
-            decoded.response.body().to_bytes(),
-            cached.response.body().to_bytes()
-        );
+        assert_eq!(CachedResponse::decode(&mut encoded.as_slice()).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

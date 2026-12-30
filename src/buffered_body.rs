@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::Hash;
+use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -9,6 +9,8 @@ use futures::Future;
 use hyper::body::{Body, Frame};
 use hyper::HeaderMap;
 use pin_project_lite::pin_project;
+
+use crate::codec;
 
 pin_project! {
     /// Future that resolves into a [`Collected`].
@@ -58,72 +60,28 @@ pub struct BufferedBody
 
 impl BufferedBody {
     /// Returns a read-only view of the raw buffered body bytes.
-    /// This is different from `to_bytes`, which serializes with metadata for persistence.
     pub fn body_bytes(&self) -> &[u8] {
         self.bufs.as_ref()
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::new();
-
-        // Serialize bufs length + data
-        let data = self.bufs.as_ref();
-        let len = data.len() as u64;
-        v.extend_from_slice(&len.to_le_bytes());
-        v.extend_from_slice(data);
-
-        // Serialize trailers as optional key/value map
-        if let Some(t) = &self.trailers {
-            v.push(1); // present flag
-            let map: HashMap<String, Vec<String>> = t
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().map(|s| vec![s.to_string()]).unwrap_or_default()))
-                .collect();
-            let mut buffer = Vec::new();
-            let encoded = postcard::to_slice(&map, &mut buffer).unwrap();
-            v.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
-            v.extend_from_slice(&encoded);
-        } else {
-            v.push(0); // not present
+    pub fn encode(&self, writer: &mut impl Write) -> io::Result<()> {
+        codec::write_bytes(writer, self.bufs.as_ref())?;
+        match &self.trailers {
+            Some(trailers) => {
+                codec::write_u8(writer, 1)?;
+                codec::write_headers(writer, trailers)
+            }
+            None => codec::write_u8(writer, 0),
         }
-
-        v
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        use std::convert::TryInto;
-        let mut pos = 0;
-
-        // Body bytes
-        let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
-        pos += 8;
-        let buf = BytesMut::from(&bytes[pos..pos + len]);
-        pos += len;
-
-        // Trailers
-        let has_trailers = bytes[pos] == 1;
-        pos += 1;
-
-        let trailers = if has_trailers {
-            let map_len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            let map_bytes = &bytes[pos..pos + map_len];
-            let map: HashMap<String, Vec<String>> = postcard::from_bytes(map_bytes).unwrap();
-            let mut hm = HeaderMap::new();
-            for (k, vs) in map {
-                for v in vs {
-                    hm.append(
-                        k.parse::<hyper::header::HeaderName>().unwrap(),
-                        v.parse::<hyper::header::HeaderValue>().unwrap(),
-                    );
-                }
-            }
-            Some(hm)
-        } else {
-            None
+    pub fn decode(reader: &mut impl Read) -> io::Result<Self> {
+        let bufs = BytesMut::from(codec::read_bytes(reader)?.as_slice());
+        let trailers = match codec::read_u8(reader)? {
+            0 => None,
+            _ => Some(codec::read_headers(reader)?),
         };
-
-        BufferedBody { bufs: buf, trailers: trailers }
+        Ok(BufferedBody { bufs, trailers })
     }
 }
 
@@ -231,18 +189,31 @@ impl Hash for BufferedBody
 mod tests {
     use super::*;
     use bytes::BytesMut;
+    use hyper::header::{HeaderName, HeaderValue};
 
     #[test]
-    fn test_to_from_bytes_roundtrip() {
-        let original_data = b"hello world";
+    fn encode_decode_roundtrip() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("0"));
         let body = BufferedBody {
-            bufs: BytesMut::from(&original_data[..]),
-            trailers: None,
+            bufs: BytesMut::from(&b"hello world"[..]),
+            trailers: Some(trailers),
         };
 
-        let serialized = body.to_bytes();
-        let deserialized = BufferedBody::from_bytes(&serialized);
+        let mut encoded = Vec::new();
+        body.encode(&mut encoded).unwrap();
+        let decoded = BufferedBody::decode(&mut encoded.as_slice()).unwrap();
 
-        assert_eq!(deserialized.bufs.as_ref(), original_data);
+        assert_eq!(decoded.body_bytes(), b"hello world");
+        assert_eq!(decoded.trailers(), body.trailers());
+    }
+
+    #[test]
+    fn decode_fails_on_truncated_input() {
+        let body = BufferedBody::from_body(b"hello world");
+        let mut encoded = Vec::new();
+        body.encode(&mut encoded).unwrap();
+
+        assert!(BufferedBody::decode(&mut &encoded[..encoded.len() - 4]).is_err());
     }
 }
