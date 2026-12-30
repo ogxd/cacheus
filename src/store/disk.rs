@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const TEMP_EXTENSION: &str = "tmp";
+const FOYER_FILE_PREFIX: &str = "foyer-storage-";
 
 /// Directory holding one file per entry, bounded by the total size of its files.
 pub struct DiskStore
@@ -42,7 +43,7 @@ impl DiskStore
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().is_some_and(|extension| extension == TEMP_EXTENSION) {
+            if is_leftover(&path) {
                 fs::remove_file(&path)?;
                 continue;
             }
@@ -186,6 +187,13 @@ where
     Ok(file.metadata()?.len())
 }
 
+/// Tells whether the file is a partial write or a file of the former foyer store.
+fn is_leftover(path: &Path) -> bool
+{
+    path.extension().is_some_and(|extension| extension == TEMP_EXTENSION)
+        || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(FOYER_FILE_PREFIX))
+}
+
 fn parse_key(path: &Path) -> Option<u128>
 {
     let name = path.file_name()?.to_str()?;
@@ -273,5 +281,18 @@ mod tests
         assert_eq!(store.len(), 0);
         assert!(!temp_file.exists());
         assert!(unknown_file.exists());
+    }
+
+    #[test]
+    fn open_removes_foyer_files()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let foyer_file = directory.path().join(format!("{}direct-fs-00000000", FOYER_FILE_PREFIX));
+        fs::write(&foyer_file, b"foyer").unwrap();
+
+        let store = DiskStore::open(directory.path(), 1024).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert!(!foyer_file.exists());
     }
 }
