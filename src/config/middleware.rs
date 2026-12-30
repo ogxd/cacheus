@@ -1,4 +1,4 @@
-use std::{str::FromStr, sync::Arc};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 use hyper::{header::{HeaderName, HeaderValue}, Request, Response, Uri};
 use serde::{Deserialize, Serialize};
@@ -184,6 +184,12 @@ pub struct Forward {
     /// The maximum number of redirects to follow. Set 0 to disable redirects.
     /// Default is 3.
     pub max_redirects: u8,
+    /// Maximum time to establish the connection to the target.
+    /// Default is 5 seconds.
+    pub connect_timeout_seconds: u64,
+    /// Maximum time for the whole upstream call, body included.
+    /// Default is 60 seconds.
+    pub timeout_seconds: u64,
     pub scheme: Option<String>,
     pub when: Option<Condition>,
     #[serde(skip)]
@@ -198,6 +204,8 @@ impl Default for Forward {
             enforce_http: false,
             use_nagle: false,
             max_redirects: 3,
+            connect_timeout_seconds: 5,
+            timeout_seconds: 60,
             scheme: None,
             when: None,
             client: None,
@@ -217,7 +225,9 @@ impl Middleware for Forward {
         }
 
         builder = builder.tcp_nodelay(!self.use_nagle);
-        
+        builder = builder.connect_timeout(Duration::from_secs(self.connect_timeout_seconds));
+        builder = builder.timeout(Duration::from_secs(self.timeout_seconds));
+
         // Try to honor HTTP/2 vs HTTP/1 preferences when specified.
         if self.enforce_http2 {
             builder = builder.http2_prior_knowledge();
@@ -281,7 +291,14 @@ impl Middleware for Forward {
             req_builder = req_builder.body(body_bytes.to_vec());
         }
 
-        let res = req_builder.send().await.expect("Failed to send request");
+        // Returning no response lets the cache middleware serve a stale entry
+        let res = match req_builder.send().await {
+            Ok(res) => res,
+            Err(e) => {
+                warn!("Failed to send request to {}: {}", target_host, e);
+                return None;
+            }
+        };
 
         // Map back to hyper::Response<BufferedBody>
         let status = res.status();
@@ -296,7 +313,13 @@ impl Middleware for Forward {
             }
         }
 
-        let bytes = res.bytes().await.expect("Failed to read response body");
+        let bytes = match res.bytes().await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!("Failed to read response body from {}: {}", target_host, e);
+                return None;
+            }
+        };
         let body = BufferedBody::from_body(&bytes);
         let response = builder.body(body).expect("Failed to build response");
         return Some(response);
@@ -451,5 +474,72 @@ mod tests {
 
         assert!(cache_response.is_none(), "Expected no response from cache since entry is stale");
         assert_eq!(call_context.variables.get("$cache_status"), Some(&"miss".to_string()));
+    }
+
+    const TRUNCATED_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
+
+    async fn forward_to(target_host: String) -> Option<Response<BufferedBody>> {
+        let mut forward = Forward {
+            target_host,
+            timeout_seconds: 1,
+            ..Default::default()
+        };
+        forward.init().await;
+        let mut request = Request::builder().uri("/file").body(BufferedBody::default()).unwrap();
+        forward.on_request(&mut CallContext::default(), &mut request).await
+    }
+
+    async fn spawn_upstream<F, Fut>(handle: F) -> String
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle(stream).await;
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn forward_returns_none_when_connection_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        assert!(forward_to(address).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn forward_returns_none_when_connection_is_closed() {
+        let address = spawn_upstream(|stream| async move { drop(stream) }).await;
+
+        assert!(forward_to(address).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn forward_returns_none_when_body_is_truncated() {
+        let address = spawn_upstream(|mut stream| async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            stream.write_all(TRUNCATED_RESPONSE).await.unwrap();
+        }).await;
+
+        assert!(forward_to(address).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn forward_returns_none_when_upstream_hangs() {
+        let address = spawn_upstream(|stream| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(stream);
+        }).await;
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), forward_to(address)).await;
+
+        assert!(result.expect("Forward did not time out").is_none());
     }
 }
