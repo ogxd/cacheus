@@ -1,4 +1,4 @@
-FROM rust:1.93-slim-bullseye AS builder
+FROM rust:1.93-slim-bookworm AS builder
 
 RUN apt-get update && \
     apt-get install pkg-config libssl-dev -y
@@ -8,11 +8,11 @@ COPY . .
 
 RUN RUSTFLAGS="-C target-feature=+aes" cargo install --path .
 
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 # Install the runtime OpenSSL libraries
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates libssl1.1 && \
+    apt-get install -y --no-install-recommends ca-certificates libssl3 && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/cargo/bin/cacheus /usr/local/bin/cacheus
