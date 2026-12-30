@@ -1,4 +1,5 @@
 mod disk;
+mod inflight;
 mod memory;
 mod retry;
 
@@ -10,6 +11,7 @@ use tokio::task::JoinHandle;
 use crate::config::cache::CachedResponse;
 use disk::DiskStore;
 use memory::MemoryLru;
+pub use inflight::{wait, FetchGuard, InflightTracker, Join};
 pub use retry::RetryTracker;
 
 /// Cache entries held in memory and, when a disk store is configured, persisted to disk.
@@ -21,6 +23,7 @@ pub struct CacheStore
     // Concurrent misses after a restart would otherwise each load the same large entry in memory
     disk_load: tokio::sync::Mutex<()>,
     retry: RetryTracker,
+    inflight: InflightTracker,
 }
 
 impl CacheStore
@@ -33,6 +36,7 @@ impl CacheStore
             disk: None,
             disk_load: tokio::sync::Mutex::new(()),
             retry: RetryTracker::default(),
+            inflight: InflightTracker::default(),
         }
     }
 
@@ -52,12 +56,18 @@ impl CacheStore
             disk,
             disk_load: tokio::sync::Mutex::new(()),
             retry: RetryTracker::default(),
+            inflight: InflightTracker::default(),
         }
     }
 
     pub fn retry(&self) -> &RetryTracker
     {
         &self.retry
+    }
+
+    pub fn inflight(&self) -> &InflightTracker
+    {
+        &self.inflight
     }
 
     /// Returns the entry from memory, or loads it from disk into memory.

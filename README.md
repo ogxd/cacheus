@@ -40,6 +40,8 @@ middlewares:
       # Will lookup in the cache and return it when cache hit.
       # Will store the response in the cache when cache miss.
       cache_name: files
+      # Concurrent misses on the same key wait for the first one's response instead of each calling the target. Default: false.
+      coalesce_misses: true
       # After the target fails, the target is not called again for this delay: the expired entry is served, or the failed response when there is none. Default: 60.
       retry_delay_seconds: 60
   - forward_request:
@@ -78,7 +80,7 @@ caches:
 | `$body_bytes` | response body length in bytes |
 | `$body_size` | the same in binary units: `812 B`, `3.4 KiB`, `117.0 MiB` |
 | `$duration_ms` | milliseconds since the request arrived |
-| `$cache_status` | `hit`, `miss`, `stale`, `delayed`, `bypass` (the cache's `when` was false) or `na` (no cache ran); also the Prometheus label |
+| `$cache_status` | `hit`, `miss`, `stale`, `delayed`, `coalesced` (waited for a concurrent fetch of the same key, with `coalesce_misses`), `bypass` (the cache's `when` was false) or `na` (no cache ran); also the Prometheus label |
 | `$cache_outcome` | `$cache_status` in words, e.g. `served from cache`, or `fetched from the target, not cached` when a miss is not stored |
 | `$forward_target` | URL the request was forwarded to |
 

@@ -271,11 +271,13 @@ pub struct CallContext {
     stale_response: Option<Response<BufferedBody>>,
     caches: Arc<HashMap<String, (CacheConfig, CacheStore)>>,
     received_at: std::time::Instant,
+    /// Held while this request fetches an entry that concurrent misses wait for.
+    fetch: Option<store::FetchGuard>,
 }
 
 impl Default for CallContext {
     fn default() -> Self {
-        Self { variables: HashMap::new(), stale_response: None, caches: Arc::default(), received_at: std::time::Instant::now() }
+        Self { variables: HashMap::new(), stale_response: None, caches: Arc::default(), received_at: std::time::Instant::now(), fetch: None }
     }
 }
 
@@ -319,6 +321,8 @@ mod tests
 
     const UPSTREAM_OK: u8 = 0;
     const UPSTREAM_UNAVAILABLE: u8 = 1;
+    /// Answers OK after a delay, so that concurrent requests overlap.
+    const UPSTREAM_SLOW: u8 = 2;
     const STALE_BODY: &[u8] = b"stale";
     const UNAVAILABLE_BODY: &[u8] = b"unavailable";
     const FRESH_BODY: &[u8] = b"fresh";
@@ -346,6 +350,9 @@ mod tests
                     let mut buffer = [0u8; 4096];
                     let _ = stream.read(&mut buffer).await;
                     calls.fetch_add(1, Ordering::SeqCst);
+                    if mode.load(Ordering::SeqCst) == UPSTREAM_SLOW {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
                     let response: Vec<u8> = match mode.load(Ordering::SeqCst) {
                         UPSTREAM_UNAVAILABLE => [b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".as_slice(), UNAVAILABLE_BODY].concat(),
                         _ => [b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".as_slice(), FRESH_BODY].concat(),
@@ -359,16 +366,17 @@ mod tests
 
     async fn start_server(upstream: &Upstream, retry_delay_seconds: u64) -> Arc<CacheusServer>
     {
-        start_server_when(upstream, retry_delay_seconds, "status_code_is: 200").await
+        start_server_when(upstream, retry_delay_seconds, "status_code_is: 200", true).await
     }
 
-    async fn start_server_when(upstream: &Upstream, retry_delay_seconds: u64, when: &str) -> Arc<CacheusServer>
+    async fn start_server_when(upstream: &Upstream, retry_delay_seconds: u64, when: &str, coalesce_misses: bool) -> Arc<CacheusServer>
     {
         let yaml = format!(
             "middlewares:
   - use_cache:
       cache_name: {CACHE_NAME}
       retry_delay_seconds: {retry_delay_seconds}
+      coalesce_misses: {coalesce_misses}
       when:
         {when}
   - forward_request:
@@ -393,9 +401,14 @@ caches:
 
     async fn start_server_with_stale_entry(upstream: &Upstream, retry_delay_seconds: u64) -> Arc<CacheusServer>
     {
+        start_server_with_stale_entry_at(upstream, retry_delay_seconds, "/file").await
+    }
+
+    async fn start_server_with_stale_entry_at(upstream: &Upstream, retry_delay_seconds: u64, uri: &str) -> Arc<CacheusServer>
+    {
         let server = start_server(upstream, retry_delay_seconds).await;
         let (cache_config, store) = server.caches.get(CACHE_NAME).unwrap();
-        let key = cache_config.create_key(&request());
+        let key = cache_config.create_key(&Request::builder().uri(uri).body(BufferedBody::default()).unwrap());
         let response = Response::builder().status(200).body(BufferedBody::from_body(STALE_BODY)).unwrap();
         store.insert(key, CachedResponse { insertion_epoch: 0, response });
         server
@@ -458,7 +471,7 @@ caches:
     async fn skipped_cache_reports_a_bypass_and_stores_nothing()
     {
         let upstream = start_upstream(UPSTREAM_OK).await;
-        let server = start_server_when(&upstream, 60, "not: { path_contains: '*latest.json*' }").await;
+        let server = start_server_when(&upstream, 60, "not: { path_contains: '*latest.json*' }", true).await;
         let template = "$cache_status, $cache_outcome, $status";
 
         assert_eq!(render(&server, "/storage/o/latest.json", template).await, "bypass, forwarded without caching, 200");
@@ -474,6 +487,51 @@ caches:
         let server = start_server(&upstream, 0).await;
 
         assert_eq!(render(&server, ARTIFACT, "$cache_status, $cache_outcome, $status").await, "miss, fetched from the target, not cached, 503");
+    }
+
+    async fn concurrent_statuses(server: &Arc<CacheusServer>, count: usize) -> Vec<String>
+    {
+        let calls = (0..count).map(|_| render(server, ARTIFACT, "$cache_status $status $body_bytes"));
+        let mut statuses = futures::future::join_all(calls).await;
+        statuses.sort();
+        statuses
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_fetch_once()
+    {
+        let upstream = start_upstream(UPSTREAM_SLOW).await;
+        let server = start_server(&upstream, 60).await;
+
+        let statuses = concurrent_statuses(&server, 5).await;
+
+        assert_eq!(statuses, [vec!["coalesced 200 5".to_string(); 4], vec!["miss 200 5".to_string()]].concat());
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(render(&server, ARTIFACT, "$cache_status").await, "hit");
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_each_fetch_without_the_flag()
+    {
+        let upstream = start_upstream(UPSTREAM_SLOW).await;
+        let server = start_server_when(&upstream, 60, "status_code_is: 200", false).await;
+
+        let statuses = concurrent_statuses(&server, 5).await;
+
+        assert_eq!(statuses, vec!["miss 200 5".to_string(); 5]);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_of_a_stale_entry_fetch_once()
+    {
+        let upstream = start_upstream(UPSTREAM_SLOW).await;
+        let server = start_server_with_stale_entry_at(&upstream, 60, ARTIFACT).await;
+
+        let statuses = concurrent_statuses(&server, 5).await;
+
+        assert_eq!(statuses, [vec!["coalesced 200 5".to_string(); 4], vec!["miss 200 5".to_string()]].concat());
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

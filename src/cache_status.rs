@@ -8,6 +8,8 @@ pub const MISS: &str = "miss";
 pub const STALE: &str = "stale";
 /// No entry to serve: the last failed response is replayed, the target failed less than the retry delay ago.
 pub const DELAYED: &str = "delayed";
+/// Another request was already fetching the entry from the target: its response is shared.
+pub const COALESCED: &str = "coalesced";
 /// The cache middleware was skipped because its `when` was false.
 pub const BYPASS: &str = "bypass";
 /// No cache middleware ran.
@@ -25,6 +27,7 @@ pub fn outcome(status: &str) -> &'static str {
         BYPASS => "forwarded without caching",
         STALE => "served stale, the target failed",
         DELAYED => "answered without calling the target, it failed recently",
+        COALESCED => "shared the response of a concurrent fetch",
         _ => "not cached",
     }
 }

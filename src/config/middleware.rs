@@ -3,7 +3,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 use hyper::{header::{HeaderName, HeaderValue}, Request, Response, Uri};
 use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
-use crate::{CallContext, buffered_body::BufferedBody, cache_status, config::{cache::CachedResponse, conditions::Condition}, variables};
+use crate::{CallContext, buffered_body::BufferedBody, cache_status, config::{cache::{CacheConfig, CachedResponse}, conditions::Condition}, store::{self, CacheStore, Join}, variables};
 use reqwest as rw;
 
 trait Middleware {
@@ -88,6 +88,9 @@ pub struct CacheMiddleware {
     /// After an upstream failure, the target is not called for this delay: the stale entry is served, or the failed response when there is none.
     #[serde(default = "default_retry_delay_seconds")]
     pub retry_delay_seconds: u64,
+    /// Concurrent misses on the same key wait for the first one's response instead of each calling the target.
+    #[serde(default)]
+    pub coalesce_misses: bool,
 }
 
 fn default_retry_delay_seconds() -> u64 {
@@ -112,7 +115,37 @@ impl CacheMiddleware {
     }
 
     fn served_from_cache(context: &CallContext) -> bool {
-        [cache_status::HIT, cache_status::STALE, cache_status::DELAYED].iter().any(|status| Self::has_status(context, status))
+        [cache_status::HIT, cache_status::STALE, cache_status::DELAYED, cache_status::COALESCED].iter().any(|status| Self::has_status(context, status))
+    }
+
+    async fn fresh_entry(cache_config: &CacheConfig, cache_instance: &CacheStore, key: u128) -> Option<Response<BufferedBody>> {
+        let cached_response = cache_instance.get(key).await?;
+        let current_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        (current_epoch.saturating_sub(cached_response.insertion_epoch) <= cache_config.ttl_seconds()).then(|| cached_response.response.clone())
+    }
+
+    /// Fetches only if no other request is fetching this key, otherwise waits for its response.
+    /// Some(response) when the request is answered, None when it must be forwarded: then this request leads the fetch, or the fetch it waited for ended without a response.
+    async fn join_fetch(&self, context: &mut CallContext, cache_config: &CacheConfig, cache_instance: &CacheStore, key: u128) -> Option<Response<BufferedBody>> {
+        if !self.coalesce_misses {
+            return None;
+        }
+        match cache_instance.inflight().join(key) {
+            Join::Leader(guard) => {
+                // The previous fetch may have stored the entry between the lookup and the join
+                if let Some(response) = Self::fresh_entry(cache_config, cache_instance, key).await {
+                    Self::set_status(context, cache_status::HIT);
+                    return Some(response);
+                }
+                context.fetch = Some(guard);
+                None
+            }
+            Join::Follower(receiver) => {
+                let response = store::wait(receiver).await?;
+                Self::set_status(context, cache_status::COALESCED);
+                Some(response)
+            }
+        }
     }
 
     /// Answer during the retry delay when the target failed without any response (transport error).
@@ -138,7 +171,8 @@ impl Middleware for CacheMiddleware {
             Self::set_status(context, cache_status::BYPASS);
             return None;
         }
-        let Some((cache_config, cache_instance)) = context.caches.get(&self.cache_name) else {
+        let caches = context.caches.clone();
+        let Some((cache_config, cache_instance)) = caches.get(&self.cache_name) else {
             log::error!("No cache named '{}' found. Verify configuration.", self.cache_name);
             // Cache not found, treat as miss
             Self::set_status(context, cache_status::MISS);
@@ -149,6 +183,9 @@ impl Middleware for CacheMiddleware {
             if cache_instance.retry().is_delayed(key) {
                 let response = cache_instance.retry().failed_response(key).unwrap_or_else(|| self.unreachable_response());
                 Self::set_status(context, cache_status::DELAYED);
+                return Some(response);
+            }
+            if let Some(response) = self.join_fetch(context, cache_config, cache_instance, key).await {
                 return Some(response);
             }
             Self::set_status(context, cache_status::MISS);
@@ -162,6 +199,15 @@ impl Middleware for CacheMiddleware {
         }
 
         if cache_instance.retry().is_delayed(key) {
+            Self::set_status(context, cache_status::STALE);
+            return Some(cached_response.response.clone());
+        }
+
+        if let Some(response) = self.join_fetch(context, cache_config, cache_instance, key).await {
+            return Some(response);
+        }
+        if self.coalesce_misses && context.fetch.is_none() {
+            // The fetch this request waited for failed: serve the stale entry, as it did
             Self::set_status(context, cache_status::STALE);
             return Some(cached_response.response.clone());
         }
@@ -194,10 +240,16 @@ impl Middleware for CacheMiddleware {
             } else {
                 Self::set_outcome(context, if has_response { cache_status::OUTCOME_NOT_STORED } else { cache_status::OUTCOME_TARGET_FAILED });
             }
+            if let Some(fetch) = context.fetch.take() {
+                fetch.publish(response.clone());
+            }
             return;
         }
         let insertion_epoch: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         cache_instance.insert(key, CachedResponse { insertion_epoch: insertion_epoch, response: response.clone().unwrap() });
+        if let Some(fetch) = context.fetch.take() {
+            fetch.publish(response.clone());
+        }
         cache_instance.retry().clear(key);
     }
 }
@@ -458,6 +510,7 @@ mod tests {
             cache_name: "test_cache".to_string(),
             when: None,
             retry_delay_seconds: 0,
+            coalesce_misses: false,
         };
 
         // Create cache
